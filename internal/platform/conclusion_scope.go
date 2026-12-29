@@ -339,6 +339,7 @@ func interpretationIssues(report *topicConclusionReport, inputs []conclusionData
 	var out []conclusionIssue
 	parts := conclusionTexts(report)
 	prices := overallPriceIssues(report, inputs, parts)
+	scopes := nameScopes(stated)
 	for _, part := range parts {
 		if strings.Contains(part[0], "/columns/") {
 			continue
@@ -346,6 +347,9 @@ func interpretationIssues(report *topicConclusionReport, inputs []conclusionData
 		var problems []string
 		if issue := prices[part[0]]; issue != "" {
 			problems = append(problems, issue)
+		}
+		if problem := nameScopeProblem(part[1], scopes); problem != "" {
+			problems = append(problems, problem)
 		}
 		if problem := periodProblem(part[1], inputs, stated); problem != "" {
 			problems = append(problems, problem)

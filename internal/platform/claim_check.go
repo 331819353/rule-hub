@@ -81,7 +81,9 @@ type claimText struct {
 	Section string   `json:"section,omitempty"`
 	Text    string   `json:"text"`
 	Phrases []string `json:"phrases"`
-	path    string
+	// RuleScope 说明规则把比较限定在哪些对象之间，核对须先筛选到这个范围。
+	RuleScope string `json:"ruleScope,omitempty"`
+	path      string
 }
 
 // findClaimTexts 找出含比较用语的文字；only 不为空时只看这些路径（修正后复核）。表头不是判断，不核对。

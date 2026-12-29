@@ -63,8 +63,11 @@ type conclusionReviewer struct {
 	owners map[string]string
 	notes  []string
 	// stated 是材料之外作者写明的文字，如各单元的规则与设计思路。
-	stated  []string
-	recheck func(*topicConclusionReport) string
+	stated []string
+	// computed 是规则步骤算出的文案，原样写入结论的句子不再另选范围重排；scopes 是规则对点名的限定。
+	computed *computedWording
+	scopes   []nameScope
+	recheck  func(*topicConclusionReport) string
 }
 
 // run 执行一次复核技能。done 为真时，即使运行随后中断也采用已接受的提交。
@@ -133,7 +136,10 @@ func splitClaimTexts(texts []claimText) [][]claimText {
 
 // checkClaims 并行核对比较用语，返回不成立的用语。某一批失败不影响其他批的结果。
 func (v *conclusionReviewer) checkClaims(ctx context.Context, report *topicConclusionReport, only map[string]bool, result *claimCheckReport) []falseClaim {
-	texts := findClaimTexts(report, only)
+	texts := v.computed.unsettled(findClaimTexts(report, only))
+	for i := range texts {
+		texts[i].RuleScope = claimScopeNote(texts[i].Text, v.scopes)
+	}
 	if len(texts) > reviewMaxTexts {
 		result.Note = fmt.Sprintf("含比较用语的文字有 %d 段，只核对了前 %d 段", len(texts), reviewMaxTexts)
 		texts = texts[:reviewMaxTexts]
@@ -306,6 +312,10 @@ func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText, o
 			continue
 		}
 		c, s, bad := h.results()
+		// 核对智能体会补充词表之外的说法，其中取自规则文案的同样不作为错误。
+		bad = slices.DeleteFunc(bad, func(w falseClaim) bool {
+			return slices.ContainsFunc(batches[i], func(t claimText) bool { return t.path == w.path && v.computed.coversQuote(t.Text, w.quote) })
+		})
 		checked, skipped, wrong = checked+c, skipped+s, append(wrong, bad...)
 	}
 	return checked, skipped, wrong, complete
@@ -341,6 +351,7 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 	if slices.ContainsFunc(periodWords, func(w periodWord) bool { return w.claim.MatchString(v.title) }) {
 		stated = append(stated, v.title)
 	}
+	v.computed, v.scopes = newComputedWording(report.ProcessedDatasets, v.data.job.inputs), nameScopes(stated)
 	pending = append(slices.Clone(pending), interpretationIssues(report, inputs, stated...)...)
 	recheck := func(next *topicConclusionReport) string {
 		feedback := v.recheck(next)
