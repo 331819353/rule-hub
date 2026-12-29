@@ -19,6 +19,7 @@ import (
 //   - 关联一行也没有匹配：带入的字段全部为空，依赖它们的条件永远不成立；
 //   - 未命中时的取值写成文字 "null"，会被当作文案输出；
 //   - 把甲指标的计算套用到乙指标的数据集上：用材料毛利率算出「费用率降幅」，会误报费用率优化。
+//   - 对名称取最大值：把前两名的名称汇总成一个时，留下的是字符顺序靠后的，而不是名次靠前的；
 //   - 箭头后面带负号：「↓-1.95%」重复表达了方向，应为「↓1.95%」。
 //
 // 只检查新的编排，不参与已发布链路的运行核验，以免既有服务因此中断；重新编排时会一并改正。
@@ -158,6 +159,9 @@ func verdictProblems(processed []*processedDataset, cards []logicCardRef, inputs
 			}
 			if field := signedArrow(step, p); field != "" {
 				out = append(out, fmt.Sprintf("%s的文案把「%s」写在箭头之后，数值为负时会写成「↓-3%%」。箭头已表示方向，先用 abs 取绝对值再写入文案。", where, field))
+			}
+			if names, _ := step.Detail[namePickKey].([]string); len(names) > 0 {
+				out = append(out, fmt.Sprintf("%s对名称取最大或最小值得到「%s」，同一组内有多个不同名称，留下的只是字符顺序靠后或靠前的一个，会写错对象。需要第几名的名称时，先用 window 的 row_number 算名次，再为每个名次各写一个 cases 字段（名次等于 1 时取「{名称}」，否则为空），分别汇总后在文案中依次写出。", where, strings.Join(names, "、")))
 			}
 			if nullText(step) {
 				out = append(out, where+"把取值写成了文字 null，会被当作文案输出。不需要文字时写空字符串，或省略 default。")

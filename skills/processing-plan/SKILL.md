@@ -99,7 +99,7 @@ description: Design how a Rule Hub unit's data is processed before anything runs
 
 - `derive`：`expr` 只能算出数值，至多 1000 字，较长时拆成多个字段；文字结果用 `cases` + `default`。除数可能为 0 时写 `if({目标} == 0, null, {实际} / {目标})`。新字段不能与已有字段同名。条件也可写成 `{"expr":"{当日金额} < {上期金额} and {上期金额} < {上上期金额}"}`，空值参与比较时不成立；与同一行另一字段比较也可写 `{"field":"当期亏损额","op":"gt","value":"{同期亏损额}"}`。
 - `aggregate`：比率用 `ratio_of_sums`（`field` 分子、`denominator` 分母、`scale` 倍数），不要对比率求和或平均。
-- `window`：`lag` 带出前几期，`dense_rank`、`rank` 取名次，`share` 求占比，`partition_max`、`partition_min` 求组内极值，`run_id`、`run_length` 求连续段的段号与段长（`field` 填 0/1 标记）。规则要求并列名次相同时用 `rank`，`orderBy` 只写排名依据；用 `row_number` 或取前 N 时，在 `orderBy` 末尾加编码字段以固定并列的次序。
+- `window`：`lag` 带出前几期，`dense_rank`、`rank` 取名次，`share` 求占比，`partition_max`、`partition_min` 求组内极值，`run_id`、`run_length` 求连续段的段号与段长（`field` 填 0/1 标记）。规则要求并列名次相同时用 `rank`，`orderBy` 只写排名依据；用 `row_number` 或取前 N 时，在 `orderBy` 末尾加编码字段以固定并列的次序。要在一句文案中写出前几名的名称时，为每个名次各写一个 `cases` 字段（名次等于 1 时取「{名称}」），汇总时分别取 `max`；不要把几个名称放在同一列取 `max`，那样只留下字符顺序靠后的一个。
 - 「近 N 期持续下行」：按对象分区、期间升序，用 `lag` 带出前 N-1 期，再用 `cases` 逐期比较；需要最新一期时，比较之后再筛选。
 - `compare_period`：同比、环比，输入须同时含本期与基期，比较后再筛选本期。
 - `pivot`：`groupBy` + `field`（取值变成列）+ 一个 `metrics`。
