@@ -117,12 +117,24 @@ func (s *Server) writeCompiledUnits(ctx context.Context, units []topicUnitConclu
 	})
 }
 
+// noMatches 判断单元读到了数据，但没有对象符合规则条件。这是正常的业务结果，不必撰写，也不算撰写失败；
+// 数据源没有返回任何数据，或有数据集未能读取时可能是上游问题，不在此列。
+func (unit topicUnitConclusion) noMatches() bool {
+	return unit.analysis != nil && !unit.analysis.hasRows() && unit.run.SourceRows > 0 && len(unit.Failures) == 0
+}
+
 // writeCompiled 是 writeCompiledUnits 的实现，write 为撰写一个单元的函数。
 func (s *Server) writeCompiled(ctx context.Context, units []topicUnitConclusion, reserve time.Duration, write func(context.Context, *unitAnalysisJob) (*topicConclusionReport, error)) {
 	var pending []*topicUnitConclusion
 	for i := range units {
 		if units[i].analysis != nil && units[i].Report != nil {
 			units[i].table = units[i].Report
+			// 没有命中的单元保留空的结果表并注明，不记为备用结论，数据不变时后台核对因此可以沿用成品。
+			if units[i].noMatches() {
+				slog.InfoContext(ctx, "compiled unit has no matching rows", "section", units[i].SectionCode, "sourceRows", units[i].run.SourceRows)
+				units[i].Notes = append(units[i].Notes, "该单元在本次数据中没有符合规则的发现。")
+				continue
+			}
 			pending = append(pending, &units[i])
 		}
 	}
@@ -147,6 +159,8 @@ func (s *Server) writeCompiled(ctx context.Context, units []topicUnitConclusion,
 			var reasons []string
 			if report != nil {
 				reasons = unverifiedReasons(report)
+			} else if err == nil && !unit.analysis.hasRows() {
+				reasons = []string{"没有可用于撰写的数据"}
 			}
 			if err != nil || report == nil || len(reasons) > 0 {
 				slog.WarnContext(ctx, "compiled unit writing fell back to the metric table", "section", unit.SectionCode, "unverified", strings.Join(reasons, "；"), "error", err)
