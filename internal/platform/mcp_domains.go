@@ -79,6 +79,8 @@ type ruleConfigShared struct {
 	numberRejections int
 	// designRejections 是因章节与设计思路不符而退回的次数。
 	designRejections int
+	// skeletonRejections 是因固定骨架缺行而退回的次数，见 design_skeleton.go。
+	skeletonRejections int
 	// context holds the statement context values the agent supplied.
 	context map[string]string
 	// batchPlans 是分批撰写的安排；batchFindings 与 batchRejections 是各批已保存的内容与退回次数，以批次编号为键。
@@ -411,6 +413,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"description":          "表述核对所需的上下文取值（见 get_unit_context 中 polishedRules.statementContext），由你分析数据层级后填写，例如 {\"产业名称\": \"制冷\"}",
 						"additionalProperties": body{"type": "string"},
 					},
+					"omittedLines": omittedLinesSchema(),
 					"recomputeDisputes": body{
 						"type":        "array",
 						"description": "仅在提交被独立重算退回后使用：对核对后仍确认正确的数字，按重算编号（如 R3）写明依据的规则与理由；有争议的数字照常交付并标记为有争议",
@@ -552,6 +555,10 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 	}
 	if requiresYuan(job.unitTexts()...) {
 		payload["amountUnit"] = yuanNotice
+	}
+	if skeleton := designSkeleton(job.design); len(skeleton) > 0 {
+		structureReq += skeletonInstruction(skeleton)
+		payload["outputSkeleton"] = skeleton
 	}
 	if structureReq != "" {
 		payload["structureRequirement"] = structureReq
@@ -1753,6 +1760,7 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	var extra struct {
 		Context           map[string]any     `json:"context"`
 		RecomputeDisputes []recomputeDispute `json:"recomputeDisputes"`
+		OmittedLines      []omittedLine      `json:"omittedLines"`
 		// PlatformFinalSubmission is set by the assistant runner (never the
 		// model) on the run's last possible submission: the gates then
 		// deliver it marked unverified instead of sending it back, so a
@@ -1795,6 +1803,10 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	}
 	h.mu.Unlock()
 	if feedback != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+	}
+	// 设计思路给出固定骨架时，每一行都须写出或说明原因。
+	if feedback := h.checkSkeleton(report, extra.OmittedLines, final); feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
 	// 加工已在设计阶段核验并采用，撰写会话不能改动它；这里只就结论表述退回，加工中没有通过的核对项随结论标明。

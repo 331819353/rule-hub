@@ -249,7 +249,7 @@ func (h *ruleConfigMCPHandler) batchContext(payload body) {
 		own[id] = true
 	}
 	h.keepDatasets(payload, func(id string) bool { return own[id] })
-	for _, key := range []string{"structureRequirement", "expectedSections", "sectionRequirements"} {
+	for _, key := range []string{"structureRequirement", "outputSkeleton", "expectedSections", "sectionRequirements"} {
 		delete(payload, key)
 	}
 	previews := h.resultPreviews(func(p *processedDataset) bool { return own[p.ID] })

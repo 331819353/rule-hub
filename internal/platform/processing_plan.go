@@ -227,7 +227,7 @@ func (h *processingPlanHandler) call(ctx context.Context, name string, rawArgs j
 // 设计思路保留，用来决定输出与图形。
 func (h *processingPlanHandler) context() body {
 	payload := h.inner.unitContext()
-	for _, key := range []string{"structureRequirement", "expectedSections", "sectionRequirements"} {
+	for _, key := range []string{"structureRequirement", "outputSkeleton", "expectedSections", "sectionRequirements"} {
 		delete(payload, key)
 	}
 	h.byClass(payload)

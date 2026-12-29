@@ -1184,7 +1184,7 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
             "<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。\n"
             f"- 当 defaultDesign=false 时，{design} 是{guide}"
             f"请先理解其意图，再依据{evidence}用自己的话写出发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值须换成真实结果。\n"
-            "- 板块严格遵守上下文的 structureRequirement：作者写明要哪些内容、板块或格式时，只输出这些，不得增加明细、补充说明、风险、建议等板块；只给出方向时才按分析结果自行组织。"
+            "- 板块严格遵守上下文的 structureRequirement：作者写明要哪些内容、板块或格式时，只输出这些，作者写明的明细必须逐项写出，作者没有要求的明细、补充说明、风险、建议等板块不得增加；只给出方向时才按分析结果自行组织。"
             "sectionRequirements 只用于理解各板块要回答什么；要求填写 designBasis 时，逐字摘录设计思路原文。\n"
             "- 撰写前先结合数据情况与设计意图确定展示的结构层级（板块 → 要点 → 必要明细），再按该结构用数据逐项丰富结论；结构只是工作提纲，不要输出提纲本身。"
             f"{suffix}")

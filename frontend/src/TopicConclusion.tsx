@@ -3,7 +3,7 @@ import { FileBarChart2 } from 'lucide-react'
 import { textValue } from './api'
 import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclusionHtml'
 import { ComparisonChart, type ComparisonRow } from './Visualization'
-import { TableScroll } from './ui'
+import { Badge, Guidance, TableScroll } from './ui'
 import { ChainRecomputeSummary, ClaimCheckSummary, NumberCheckSummary, ProcessedDatasets, RecomputeSummary, VerificationSummary, type ChainRecompute, type ClaimCheck, type NumberCheck, type ProcessedDataset, type ProcessingVerification, type RecomputeCheck } from './ProcessedDatasets'
 
 export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'muted' | 'info' | 'warning' | 'critical' | 'emphasis' }
@@ -74,6 +74,28 @@ export type TopicConclusionReport = {
   recompute?: RecomputeCheck
   /** Why the conclusion was delivered without passing every check. */
   unverified?: string[]
+  /** 设计思路固定骨架中没有写出的行，仅在预览中提示作者。 */
+  missingLines?: MissingLine[]
+}
+
+/** 固定骨架中没有写出的一行：没有命中、缺少数据，或撰写时遗漏且没有说明。 */
+type MissingLine = { line: number; text: string; reason: 'no_match' | 'no_data' | 'unexplained'; detail?: string }
+
+const missingLineReasons: Record<MissingLine['reason'], { label: string; tone: 'neutral' | 'warning' | 'danger'; hint: string }> = {
+  no_match: { label: '本次未命中', tone: 'neutral', hint: '' },
+  no_data: { label: '缺少数据', tone: 'warning', hint: '由撰写智能体说明，请核对数据集与规则配置。' },
+  unexplained: { label: '漏写', tone: 'danger', hint: '多次退回后仍没有写出，也没有可采信的原因，请重新生成。' },
+}
+
+/** 列出结论没有写出的骨架行及原因，帮助作者区分未命中、缺少数据与漏写；这些说明不属于结论正文。 */
+function MissingLines({ items }: { items: MissingLine[] }) {
+  return <Guidance tone={items.some(item => item.reason !== 'no_match') ? 'warning' : 'info'}>
+    <p>设计思路要求的输出有 {items.length} 行没有写入结论（仅预览可见）：</p>
+    <ul className="topic-preview-notes">{items.map(item => {
+      const reason = missingLineReasons[item.reason] ?? missingLineReasons.unexplained
+      return <li key={item.line}><Badge tone={reason.tone}>{reason.label}</Badge> 第 {item.line} 行「{item.text}」{(item.detail || reason.hint) && '：'}{[item.detail, reason.hint].filter(Boolean).join('。')}</li>
+    })}</ul>
+  </Guidance>
 }
 
 /**
@@ -244,6 +266,7 @@ export function TopicConclusion({ report, label = '主题结论', datasetNames, 
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}</Fragment>)}
     </section>)}</div>
+    {!!report.missingLines?.length && <MissingLines items={report.missingLines} />}
     {report.numberCheck && <NumberCheckSummary check={report.numberCheck} />}
     {report.chainRecompute && <ChainRecomputeSummary check={report.chainRecompute} />}
     {report.claimCheck && <ClaimCheckSummary check={report.claimCheck} />}

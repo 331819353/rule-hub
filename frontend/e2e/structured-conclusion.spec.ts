@@ -43,6 +43,10 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
       title: '库存核对', sections: [{ heading: '核对结果', layout: 'table', columns: ['发现'], rows: [['库存差额需要复核']] },
         { heading: '', layout: 'paragraphs', items: ['华东库存正常'] }],
       styledText: { '/sections/0/rows/0/0': [{ text: '库存差额需要复核', tone: 'warning' }] },
+      missingLines: [
+        { line: 2, text: '—国内：{产业}-{X}%', reason: 'no_match', detail: '按「收入同比 < 0」查询，没有命中的行' },
+        { line: 3, text: '—海外：{区域}增量{X}', reason: 'unexplained' },
+      ],
     },
   } } }))
   await page.goto('/workspaces/' + fixture.tenantId + '/topics/' + topic.code + '')
@@ -50,6 +54,10 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
   await page.getByRole('button', { name: '生成预览', exact: true }).click()
   const conclusions = page.getByRole('region', { name: '分析结论', exact: true })
   await expect(conclusions.getByRole('cell', { name: '库存差额需要复核' })).toBeVisible()
+  // 固定骨架中没有写出的行在结论下方提示作者，区分未命中与漏写。
+  await expect(conclusions.getByText('设计思路要求的输出有 2 行没有写入结论')).toBeVisible()
+  await expect(conclusions.getByRole('listitem').filter({ hasText: '第 2 行' })).toContainText('本次未命中')
+  await expect(conclusions.getByRole('listitem').filter({ hasText: '第 3 行' })).toContainText('漏写')
   // 没有标题的板块只显示正文，不留空标题。
   await expect(conclusions.getByText('华东库存正常')).toBeVisible()
   await expect(conclusions.locator('.topic-conclusion-unit h4')).toHaveCount(1)

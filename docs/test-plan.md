@@ -58,6 +58,7 @@
 | 单元版本的结论样式 | 发布含规则的单元后调用 `GET .../scenes/{code}/versions/{version}/conclusion`，再重新编排草稿后重试；另用数据授权不同的账号读取 | 始终返回发布时的结论且 `matched` 为真；授权不一致时返回 `exists:false` |
 | 分析单元规则结论预览 | 调用 `POST .../scenes/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
 | 主题结论的期间与明细 | 主题设计写明「需要列出…明细」，材料、规则与参数均未说明期间，分别执行效果预览与正式结论请求 | 两处结论都含该明细表，对象齐全，缺少时由平台按加工结果补上；正文不出现「本月」「今年」等没有依据的期间用语；限定标题、板块数或篇幅的设计不增加明细板块 |
+| 固定骨架缺行 | 单元设计思路列出「输出结构（仅此骨架，逐行渲染）」与多行带占位符的文案，让部分行没有对象命中、部分行缺少数据，执行效果预览 | 有命中的行全部写出；没有写出的行只在结论下方提示「本次未命中」或「缺少数据」，正文与对外接口不含这些说明 |
 | 主题结论的金额写法 | 分别执行效果预览与正式结论请求，结果中含以元计的金额列 | 标题与正文中能与结果精确对应的金额都带「元」并统一两位小数，表格由表头标明单位；数量、占比及无法对应的数值保持原样；设计或规则另有单位、小数要求时按要求书写 |
 | 长期账号密码换票与对外 SSE 结论查询 | 签发长期 API Key（无过期时间），调用 `POST /api/v1/auth/token` 换票；以错误密码、原始密码、有效票据调用 `POST /api/v1/topics/{code}/conclusions`；再分别执行密码重置与撤销 | 换票返回 `200 {accessToken:"rht_...", tokenType:"Bearer", expiresIn, expiresAt}`；错误密码与原始密码直调均返回 `401`；有效票据返回 `Content-Type: text/event-stream` 且只推送单行 `data:` JSON 的 `{"event":"message","answer":...}` 事件，按序拼接 `answer` 得到完整 HTML（综合多个单元时核对后一次推送），连接关闭即结束，无原始行/证据/元数据泄露；密码重置或撤销后旧票据立即返回 `401`；异步提交返回 `202` 且 `executionId` 重取仅返回纯净结论 |
 | 旧对外接口下线 | 使用 API Key 请求 `GET /api/v1/topics`、`openapi.json`，以及尝试访问 `/rules`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` | `outputs` 与 OpenAPI 只列出发行版开放的接口；旧规则与按服务编码的数据路由返回 `404`；签发 API Key 传入非 `conclusions` 输出类型被拒绝 |
