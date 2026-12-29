@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"rulehub/internal/engine"
@@ -29,15 +30,17 @@ type topicAPIDocument struct {
 }
 
 type topicAPIOperation struct {
-	Title             string              `json:"title"`
-	Method            string              `json:"method"`
-	Path              string              `json:"path"`
-	ParameterEndpoint string              `json:"parameterEndpoint,omitempty"`
-	Parameters        []body              `json:"parameters,omitempty"`
-	Constraints       []engine.Constraint `json:"constraints,omitempty"`
-	Notes             []string            `json:"notes"`
-	Fields            []topicAPIField     `json:"fields"`
-	Sections          []topicAPISection   `json:"sections,omitempty"`
+	Title             string `json:"title"`
+	Method            string `json:"method"`
+	Path              string `json:"path"`
+	ParameterEndpoint string `json:"parameterEndpoint,omitempty"`
+	Parameters        []body `json:"parameters,omitempty"`
+	// BodyFields 是请求体中与 params 同级的字段（目前只有结论接口的 refresh），格式与 Parameters 相同。
+	BodyFields  []body              `json:"bodyFields,omitempty"`
+	Constraints []engine.Constraint `json:"constraints,omitempty"`
+	Notes       []string            `json:"notes"`
+	Fields      []topicAPIField     `json:"fields"`
+	Sections    []topicAPISection   `json:"sections,omitempty"`
 	// Output 是接口路径末段：conclusions、data 或 charts。
 	Output serviceOutput `json:"output"`
 }
@@ -333,6 +336,8 @@ func (op topicAPIOperation) forOutput(output serviceOutput, path string) topicAP
 		return op
 	}
 	op.Output, op.Path = output, path+"/"+string(output)
+	// refresh 只属于结论接口，派生出的数据与图形卡片接口不带。
+	op.BodyFields = nil
 	op.ParameterEndpoint = op.Path + "/parameters"
 	shared := "与结论接口使用相同的票据、检索参数、sectionCode 与 datasetId；不调用模型，直接返回 JSON。支持 Prefer: respond-async 异步排队。"
 	execution := []topicAPIField{
@@ -381,6 +386,12 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 			{"data.event = message", "object", "唯一的事件类型：{\"event\":\"message\",\"answer\":\"<p>本周东区…\"}，综合多个单元的结论核对通过后才一次推送全文，等待期间只有心跳，其余情况边撰写边推送；不要假定事件的条数与大小。按到达顺序拼接 answer 即得完整结论 HTML（h3 标题、section/h4 板块、p 段落、ul/li 要点、table 表格），连接正常关闭即表示结束；运行时错误同样以 message 推送错误提示"},
 		},
 	}
+	// 只有编制过的发行版才保存结论成品（见 external_results.go 中的同一判断），未编制的发行版每次调用都重新撰写，
+	// 因此不写成品与 refresh 的说明，避免调用方误以为结论会被沿用。
+	if topic.Compiled != nil {
+		op.Notes = append(op.Notes, productDocumentNotes()...)
+		op.BodyFields = productBodyFields()
+	}
 	for _, entry := range topic.Sections {
 		index := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })
 		unit := entry.reference().snapshot(t)
@@ -406,4 +417,40 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 		op.Sections = append(op.Sections, section)
 	}
 	return op, nil
+}
+
+// productHours 把成品的时间常量写成「N 小时」，文档中的时长因此始终与实际行为一致。
+func productHours(d time.Duration) string {
+	return fmt.Sprintf("%d 小时", int(d.Hours()))
+}
+
+// productValidityNote 说明结论成品：只有请求体显式传 refresh=false 才使用，以及此时多久内直接返回、过期后如何核对、
+// 数据源不可用时如何处理、直接返回成品时附带的核对时间响应头。分享页接口文档与 OpenAPI 的接口描述共用这段文字。
+func productValidityNote() string {
+	return "结论按「发行版 + 参数 + 数据授权」保存为成品。默认每次调用都重新撰写结论并更新成品；请求体传 \"refresh\": false 时才使用成品：" +
+		productHours(productFreshWindow) + "内核对过数据的成品直接返回，不读取数据源，也不重新撰写；" +
+		"同步调用直接返回成品时带响应头 " + productTimeHeader + "，值为最近一次核对数据的时间（UTC，RFC 3339），异步调用与其余情况不带此响应头。" +
+		"超过 " + productHours(productFreshWindow) + "后先重新读取数据核对，加工结果没有变化就沿用原结论，有变化才重新撰写；近 " + productHours(productActiveSpan) + "调用过的参数由后台提前核对，通常不必等待。" +
+		"数据源暂时不可用时，返回 " + productHours(productFallbackAge) + "内核对过的成品，并在结论末尾附「数据时间」一节。"
+}
+
+// productRefreshNote 说明请求体的 refresh 字段：省略时为 true，按最新数据重新撰写结论；传 false 才沿用成品。
+// 分享页接口文档的请求参数表与 OpenAPI 请求体中该字段的描述共用这段文字。
+func productRefreshNote() string {
+	return "与 params 同级，默认 true：重新读取数据并重新撰写结论、更新成品，加工结果没有变化时也不沿用原结论，通常需要几分钟，" +
+		"建议同时使用 Prefer: respond-async；数据源不可用时直接报错，不退回已有成品。" +
+		"传 false 时沿用已有成品，数据有变化才重新撰写。" +
+		"refresh 只用于结论接口，数据与图形卡片接口每次都按最新数据加工，传 true 会返回 400。"
+}
+
+// productBodyFields 列出结论接口请求体中与 params 同级的字段，分享页据此在「请求参数」表中单列一行，
+// 并写进请求示例。说明文字里的一段话容易被略过，调用方主要看参数表，因此 refresh 必须出现在表里。
+func productBodyFields() []body {
+	return []body{{"name": "refresh", "type": "boolean", "required": false, "default": true, "description": productRefreshNote()}}
+}
+
+// productDocumentNotes 是结论接口在分享页接口文档中追加的说明：成品的使用条件、有效期与核对时间响应头。
+// refresh 字段本身列在请求参数表中（productBodyFields），这里不再重复。
+func productDocumentNotes() []string {
+	return []string{productValidityNote()}
 }

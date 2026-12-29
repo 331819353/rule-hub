@@ -14,6 +14,8 @@ type Field = { path: string; type: string; description: string }
 type Section = { code: string; title: string; parameterGroups?: Array<{ datasetId: string; parameters: string[] }> }
 type Operation = {
   title: string; method: 'GET' | 'POST'; path: string; responseContentType?: string; parameterEndpoint?: string; parameters?: Parameter[]
+  /** 请求体中与 params 同级的字段（结论接口的 refresh），格式与 parameters 相同。 */
+  bodyFields?: Parameter[]
   constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]; output?: 'conclusions' | 'data' | 'charts'
 }
 type TopicDocument = { kind: SubjectKind; name: string; topicCode: string; topicVersion: number; operations: Operation[] }
@@ -221,6 +223,8 @@ function DocumentContent({ document }: { document: TopicDocument }) {
       const sse = isSSEOperation(operation)
       const example: JsonObject = {
         params: Object.fromEntries(parameters.filter(parameter => document.kind !== 'dataset' || parameter.required || parameter.shape !== 'filter').map(parameter => [parameter.name, exampleValue(parameter)])),
+        // 与 params 同级的字段按默认值写进示例，调用方照抄即可看到它的位置与写法。
+        ...Object.fromEntries((operation.bodyFields ?? []).map(field => [field.name, exampleValue(field)])),
         ...(operation.output === 'data' ? { page: 1, pageSize: 100 } : {}),
       }
       const opKey = `${operation.method} ${operation.path}`
@@ -248,6 +252,11 @@ function DocumentContent({ document }: { document: TopicDocument }) {
             {operation.method === 'POST' && <div className="fields">
               <h3>请求参数</h3>
               {parameters.length > 0 ? <ParameterTable parameters={parameters} /> : <p className="muted">此接口的 params 对象可以为空。</p>}
+              {!!operation.bodyFields?.length && <>
+                <h3>请求体其他字段</h3>
+                <p className="muted">以下字段与 <code>params</code> 同级，不放在 <code>params</code> 内。</p>
+                <ParameterTable parameters={operation.bodyFields} />
+              </>}
               {operation.constraints?.map(({ left, right }) => <p className="muted" key={`${left}/${right}`}><code>{left}</code> 须早于或小于 <code>{right}</code>。</p>)}
               <h3>请求格式示例</h3>
               <p className="muted">{parameters.length ? '在 params 中按编码分别传值，清单参数支持英文或中文逗号分隔（如 a,b,c），选填参数可省略。' : '发送 JSON 请求体。'}</p>

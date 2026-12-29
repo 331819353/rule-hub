@@ -61,15 +61,16 @@ def main():
             print(f"{label}：{seconds:.1f} 秒，{len(text)} 字，生成于 {generated}", flush=True)
             return answer, ref, generated, verified
 
-        generate("首次调用", {"params": {}})
-        base = generate("普通调用", {"params": {}})
-        fresh = generate("主动重新生成", {"params": {}, "refresh": True})
+        # refresh 省略时默认为 true（每次重新撰写），沿用成品须显式传 false。
+        generate("首次调用", {"params": {}, "refresh": False})
+        base = generate("沿用成品的调用", {"params": {}, "refresh": False})
+        fresh = generate("默认调用（重新生成）", {"params": {}})
         print("文字与上次" + ("相同" if fresh[0] == base[0] else "不同"), flush=True)
         if fresh[2] == base[2]:
-            failures.append("主动重新生成沿用了旧结论")
-        after = generate("之后的普通调用", {"params": {}})
+            failures.append("默认调用沿用了旧结论")
+        after = generate("之后沿用成品的调用", {"params": {}, "refresh": False})
         if after[2] != fresh[2] or after[0] != fresh[0]:
-            failures.append("普通调用没有得到重新生成后的结论")
+            failures.append("沿用成品的调用没有得到重新生成后的结论")
         if args.background and not failures:
             service, version, key = fresh[1]
             query(f"UPDATE rulehub_release_products SET verified_at=now()-interval '2 hours',refresh_at=NULL "

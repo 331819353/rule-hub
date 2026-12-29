@@ -267,7 +267,15 @@ func (s *Server) buildKeyOpenAPI(rq *request, key apiKey, topicCode string) (bod
 	}
 	outputs := topic.outputs()
 	path := base + "/" + string(outputConclusions)
-	requestSchema := queryRequestSchema(params, nil)
+	// 编制过的发行版才保存结论成品，条件与 external_results.go 及分享页接口文档一致。
+	// 此时在结论接口上补充三处说明：接口描述写成品有效期，请求体声明 refresh，200 响应声明核对时间响应头。
+	// 数据与图形卡片接口不接受 refresh，因此只加在结论接口的请求体上。
+	products := topic.Compiled != nil
+	var conclusionExtra body
+	if products {
+		conclusionExtra = body{"refresh": body{"type": "boolean", "default": true, "description": productRefreshNote()}}
+	}
+	requestSchema := queryRequestSchema(params, conclusionExtra)
 	errorContent := body{"application/json": body{"schema": body{"$ref": "#/components/schemas/Error"}}}
 	queryOp := body{
 		"operationId": "queryConclusions",
@@ -291,6 +299,13 @@ func (s *Server) buildKeyOpenAPI(rq *request, key apiKey, topicCode string) (bod
 			},
 			"default": body{"description": "流启动前校验、鉴权或限流失败", "content": errorContent},
 		},
+	}
+	if products {
+		queryOp["description"] = productValidityNote()
+		queryOp["responses"].(body)["200"].(body)["headers"] = body{productTimeHeader: body{
+			"description": "结论依据的数据最近一次核对的时间（UTC）。只在同步调用直接返回 " + productHours(productFreshWindow) + "内核对过的成品时提供；本次重新读取数据核对或重新撰写时没有此响应头",
+			"schema":      body{"type": "string", "format": "date-time"},
+		}}
 	}
 	paths[path] = body{"post": queryOp}
 	for _, output := range outputs {

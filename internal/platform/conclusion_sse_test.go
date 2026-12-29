@@ -327,6 +327,58 @@ func TestOpenAPIAndTopicAPIDocumentDescribeSSEConclusionOnly(t *testing.T) {
 	if len(execProps) != 2 || execProps["title"] == nil || execProps["sections"] == nil {
 		t.Fatalf("GET /executions/{executionId} JSON schema must expose only title and sections, got %+v", execProps)
 	}
+
+	// 未编制的发行版每次调用都重新撰写，没有结论成品：分享页文档与 OpenAPI 都不应出现 refresh 与核对时间响应头。
+	specJSON, _ := json.Marshal(spec)
+	for _, text := range []string{docText, string(specJSON)} {
+		if strings.Contains(text, "refresh") || strings.Contains(text, productTimeHeader) {
+			t.Fatalf("uncompiled release must not document products: %s", text)
+		}
+	}
+
+	// 编制过的发行版保存结论成品：两处文档都要写明有效期、refresh 字段与核对时间响应头。
+	compiled, err := configDecode[topicConfig](topicRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled.Compiled = &engine.CompiledTopicPlan{}
+	if topicRelease.Config, err = json.Marshal(compiled); err != nil {
+		t.Fatal(err)
+	}
+	doc, err = server.buildTopicAPIDocument(tenant, tenant.Resources["topics"]["rev"])
+	if err != nil || len(doc.Operations) != 1 {
+		t.Fatalf("compiled release document: %+v %v", doc, err)
+	}
+	notes := strings.Join(doc.Operations[0].Notes, "\n")
+	for _, want := range []string{"1 小时内核对过数据的成品直接返回", productTimeHeader, "默认每次调用都重新撰写", `"refresh": false`} {
+		if !strings.Contains(notes, want) {
+			t.Fatalf("compiled release document must mention %q: %s", want, notes)
+		}
+	}
+	// refresh 要列在请求参数表里（bodyFields），默认值与服务端实际行为一致，为 true。
+	fields := doc.Operations[0].BodyFields
+	if len(fields) != 1 || fields[0]["name"] != "refresh" || fields[0]["type"] != "boolean" || fields[0]["default"] != true ||
+		!strings.Contains(fields[0]["description"].(string), "返回 400") {
+		t.Fatalf("compiled release document must list refresh among body fields: %+v", fields)
+	}
+	if derived := doc.Operations[0].forOutput(outputData, "/api/v1/topics/rev"); len(derived.BodyFields) != 0 {
+		t.Fatalf("data operation must not list refresh: %+v", derived.BodyFields)
+	}
+	if spec, err = server.keyOpenAPI(rq, key, "rev"); err != nil {
+		t.Fatalf("keyOpenAPI for compiled release failed: %v", err)
+	}
+	conclusionsOp = spec["paths"].(body)["/api/v1/topics/rev/conclusions"].(body)["post"].(body)
+	if description, _ := conclusionsOp["description"].(string); !strings.Contains(description, "1 小时内核对过数据的成品直接返回") {
+		t.Fatalf("conclusions operation must describe product validity: %q", description)
+	}
+	requestProps := conclusionsOp["requestBody"].(body)["content"].(body)["application/json"].(body)["schema"].(body)["properties"].(body)
+	if refresh, _ := requestProps["refresh"].(body); refresh["type"] != "boolean" || refresh["default"] != true {
+		t.Fatalf("conclusions request must declare boolean refresh: %+v", requestProps["refresh"])
+	}
+	headers, _ := conclusionsOp["responses"].(body)["200"].(body)["headers"].(body)
+	if header, _ := headers[productTimeHeader].(body); header["schema"].(body)["format"] != "date-time" {
+		t.Fatalf("conclusions 200 response must declare %s: %+v", productTimeHeader, headers)
+	}
 }
 
 // TestConclusionSSEStreamRelayIsVerbatimAndTerminal checks that relayed Pi

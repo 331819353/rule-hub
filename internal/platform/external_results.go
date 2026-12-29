@@ -44,9 +44,16 @@ type conclusionQuery struct {
 	ResultID string `json:"resultId"`
 	Page     *int   `json:"page"`
 	PageSize *int   `json:"pageSize"`
-	// Refresh 只用于结论：调用方主动要求重新生成，按最新数据重新撰写，数据没有变化时也不沿用成品。
-	// 后台核对成品的任务也带此标记，但数据没有变化时沿用成品。
-	Refresh bool `json:"refresh"`
+	// Refresh 只用于结论，省略时按 true 处理：按最新数据重新撰写，数据没有变化时也不沿用成品。
+	// 调用方显式传 false 才沿用已有成品。用指针区分「没有填写」与「填写了 false」：
+	// 数据与图形卡片接口不接受 refresh，只有显式传 true 才拒绝，省略或 false 都照常执行。
+	// 后台核对成品的任务也带 true，但数据没有变化时沿用成品。
+	Refresh *bool `json:"refresh"`
+}
+
+// rewrite 说明结论调用是否要求重新撰写：没有填写 refresh 时默认重新撰写，显式传 false 才沿用成品。
+func (q conclusionQuery) rewrite() bool {
+	return q.Refresh == nil || *q.Refresh
 }
 
 // forSubject 为单元接口补上章节：单元只有自身一个章节，不必由调用方填写，也不做主题综合。
@@ -236,7 +243,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if err := topic.requireOutput(output); err != nil {
 		return nil, err
 	}
-	if output != outputConclusions && input.Refresh {
+	// 只拒绝显式传入的 true：省略时的默认值只对结论接口有意义，不能让数据与图形卡片的普通调用失败。
+	if output != outputConclusions && input.Refresh != nil && *input.Refresh {
 		return nil, issue(400, "INVALID_PARAMETERS", "refresh 仅用于结论接口，数据与图形卡片每次都按最新数据加工", "/refresh")
 	}
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
@@ -262,7 +270,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		if product, err = s.loadProduct(rq.r.Context(), ref); err != nil {
 			return nil, err
 		}
-		if !input.Refresh && product.fresh(time.Now()) {
+		if !input.rewrite() && product.fresh(time.Now()) {
 			return logMeta, s.deliverProduct(rq, product, ref, productDelivered)
 		}
 	}
@@ -320,7 +328,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			if e != nil {
 				// 数据源暂时不可用时使用近期核对过的成品，并写明数据时间；要求最新数据的调用照常报错。
-				if payload, ok := product.fallback(ctx, e, time.Now()); ok && !input.Refresh {
+				if payload, ok := product.fallback(ctx, e, time.Now()); ok && !input.rewrite() {
 					noteDegraded(ctx, "「"+entry.Title+"」的数据源暂时不可用，已使用此前的结论成品。", nil, e)
 					if err := productDelivered(&workRQ, payload); err != nil {
 						return failStream(err)
@@ -475,7 +483,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		if ref.key != "" {
 			dataDigest = productDigest(unitOutcomes, design)
 			// 后台核对（warm）只在数据变化时重写，调用方主动刷新则一律重写。
-			reused = product.reusable(dataDigest, input.Refresh && !warm)
+			reused = product.reusable(dataDigest, input.rewrite() && !warm)
 		}
 		composeCtx := streamCtx
 		if sse != nil {

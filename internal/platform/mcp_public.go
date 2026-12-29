@@ -391,7 +391,7 @@ func (h *publicMCPHandler) tools() []mcpToolDefinition {
 					"sectionCode": str("只调用主题中的一个章节，取自该主题的说明书，仅用于主题"),
 					"datasetId":   str("只使用所选章节中的一个数据集，仅用于主题，须同时指定 sectionCode"),
 					"resultId":    resultID, "page": page, "pageSize": size,
-					"refresh":        body{"type": "boolean", "description": "按最新数据重新撰写结论，不使用已有成品；数据没有变化时也会重写，耗时较长，仅用于结论"},
+					"refresh":        body{"type": "boolean", "default": true, "description": "仅用于结论，默认 true：按最新数据重新撰写结论，不使用已有成品，数据没有变化时也会重写，耗时较长。传 false 时沿用近期核对过的成品，数据有变化才重写"},
 					"async":          body{"type": "boolean", "description": "数据与图形卡片也改用后台任务。数据量大、曾经超时的对象使用；结论始终如此"},
 					"includeHtml":    html,
 					"serviceVersion": integer(1, 1<<31-1, "发行版编号，省略时使用授权的发行版"),
@@ -514,14 +514,15 @@ type mcpCall struct {
 	ID string `json:"id"`
 	mcpTarget
 	mcpPaging
-	Output         serviceOutput   `json:"output"`
-	Params         json.RawMessage `json:"params"`
-	SectionCode    string          `json:"sectionCode"`
-	DatasetID      string          `json:"datasetId"`
-	Refresh        bool            `json:"refresh"`
-	Async          bool            `json:"async"`
-	IncludeHTML    bool            `json:"includeHtml"`
-	ServiceVersion int             `json:"serviceVersion"`
+	Output      serviceOutput   `json:"output"`
+	Params      json.RawMessage `json:"params"`
+	SectionCode string          `json:"sectionCode"`
+	DatasetID   string          `json:"datasetId"`
+	// Refresh 没有填写时不下传，由结论接口按默认值 true 处理；填写了才原样下传。
+	Refresh        *bool `json:"refresh"`
+	Async          bool  `json:"async"`
+	IncludeHTML    bool  `json:"includeHtml"`
+	ServiceVersion int   `json:"serviceVersion"`
 }
 
 // payload 校验一项调用并组成接口请求体。只带填写了的字段，不适用的字段由接口拒绝。
@@ -547,8 +548,8 @@ func (c mcpCall) payload() (body, error) {
 	if c.DatasetID != "" {
 		out["datasetId"] = c.DatasetID
 	}
-	if c.Refresh {
-		out["refresh"] = true
+	if c.Refresh != nil {
+		out["refresh"] = *c.Refresh
 	}
 	return out, nil
 }
