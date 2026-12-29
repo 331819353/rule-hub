@@ -291,6 +291,8 @@ func cellText(v any) string {
 type summedMetric struct {
 	name   string
 	counts func(row int) bool
+	// group 返回源行所在的分组。不同分组的行分别得出各自的结果，不会相加。
+	group func(row int) string
 }
 
 // summedMetrics 列出 p 的求和、平均与计数指标。规则常要求把上级与下级分成不同的项（「其中海外小V贡献、并购区贡献」），
@@ -327,6 +329,7 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 			known[field] = !aggregated && deriveOnRows(step, append(slices.Clone(src.Columns), p.Columns...), rows, known)
 		case "aggregate", "pivot":
 			metrics, _ := step.Detail["metrics"].([]body)
+			groups := groupsOnRows(step, rows, known)
 			for _, m := range metrics {
 				op, _ := m["op"].(string)
 				if op != "sum" && op != "avg" && op != "count" {
@@ -334,7 +337,7 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 				}
 				field, _ := m["field"].(string)
 				alias, _ := m["alias"].(string)
-				metric := summedMetric{name: alias, counts: func(int) bool { return true }}
+				metric := summedMetric{name: alias, counts: func(int) bool { return true }, group: groups}
 				if field != "" && known[field] && !aggregated {
 					// 后面的步骤可能改写同名字段，先记下此时的取值。
 					used := make([]bool, len(rows))
@@ -348,9 +351,10 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 				}
 				out = append(out, metric)
 			}
-			// 汇总之后的字段不再与源行一一对应。
+			// 汇总之后的字段不再与源行一一对应，只有分组字段仍是各源行原来的取值。
 			aggregated = true
-			clear(known)
+			grouped, _ := step.Detail["groupBy"].([]string)
+			maps.DeleteFunc(known, func(field string, _ bool) bool { return !slices.Contains(grouped, field) })
 		case "sort", "select", "limit":
 		default:
 			// 关联与窗口带入的字段无法在源行上重算，同名时以它们为准。
@@ -362,6 +366,25 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 		}
 	}
 	return out
+}
+
+// groupsOnRows 返回源行在这次汇总中所在的分组，行转列的每个取值也各自成组。
+// 无法在源行上重算的分组字段不参与区分，相当于把更多行视为同一组，不会放过真正的重复。
+func groupsOnRows(step processedStepLog, rows []body, known map[string]bool) func(row int) string {
+	fields, _ := step.Detail["groupBy"].([]string)
+	fields = slices.Clone(fields)
+	if split, _ := step.Detail["pivot"].(string); split != "" {
+		fields = append(fields, split)
+	}
+	keys := make([]string, len(rows))
+	for i, row := range rows {
+		for _, f := range fields {
+			if known[f] {
+				keys[i] += cellText(row[f]) + "\x00"
+			}
+		}
+	}
+	return func(row int) string { return keys[row-1] }
 }
 
 // filterOnRows 在源行上重算一个筛选步骤，把被筛去的行在 kept 中记为 false，返回是否能够重算。
@@ -537,18 +560,19 @@ func checkHierarchy(p *processedDataset, src conclusionDatasetInput, report *ver
 		}
 		for _, metric := range metrics {
 			var rows []int
-			in := map[string]bool{}
+			// in 记录各分组中已计入的节点。
+			in := map[[2]string]bool{}
 			for _, n := range lineage {
 				if n >= 1 && n <= len(src.Rows) && metric.counts(n) {
 					rows = append(rows, n)
-					in[cellText(src.Rows[n-1][node])] = true
+					in[[2]string{metric.group(n), cellText(src.Rows[n-1][node])}] = true
 				}
 			}
 			for _, n := range rows {
 				child := cellText(src.Rows[n-1][node])
 				// 逐级向上查找，限制层数以防数据中有循环。
 				for up, steps := parentOf[child], 0; up != "" && steps < 64; up, steps = parentOf[up], steps+1 {
-					if in[up] {
+					if in[[2]string{metric.group(n), up}] {
 						report.fail(invariantHierarchy, firstRuleRef(p), p.ID, "", fmt.Sprintf(
 							"%s 第 %d 行的「%s」把「%s」与它的下级「%s」一起汇总（%s 是 %s 的层级字段），同一笔数会被重复计数；请先筛选到同一层级（例如只保留目标层级的行，或只保留叶子节点）再汇总，整体数值直接取上级行。",
 							p.ID, i+1, metric.name, up, child, parent, node))
@@ -572,10 +596,15 @@ func checkTotalRows(p *processedDataset, src conclusionDatasetInput, report *ver
 					rows = append(rows, n)
 				}
 			}
-			if len(rows) < 2 {
-				continue
+			size := map[string]int{}
+			for _, n := range rows {
+				size[metric.group(n)]++
 			}
 			for _, n := range rows {
+				// 单独成组的合计行只是取它自己的数值。
+				if size[metric.group(n)] < 2 {
+					continue
+				}
 				for _, c := range src.Columns {
 					if v := cellText(src.Rows[n-1][c.Field]); v != "" && totalRowPattern.MatchString(v) {
 						report.fail(invariantTotalRow, firstRuleRef(p), p.ID, "", fmt.Sprintf(

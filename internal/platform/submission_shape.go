@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -176,6 +177,44 @@ func decodeNumbers(raw []byte, dst any) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	return decoder.Decode(dst)
+}
+
+// unquoteLists 还原被整体加上引号的列表。模型有时把 recipes、steps 等数组写成一段 JSON 文字，内容本身有效，
+// 逐次退回只会耗尽轮次。keys 是应为数组的字段，逐层查找；文字不是有效的 JSON 数组时保持原样，由后续解码报错。
+func unquoteLists(raw []byte, keys ...string) []byte {
+	var root any
+	if decodeNumbers(raw, &root) != nil {
+		return raw
+	}
+	changed := false
+	var visit func(v any)
+	visit = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, item := range x {
+				if text, ok := item.(string); ok && slices.Contains(keys, k) {
+					var list []any
+					if text = strings.TrimSpace(text); strings.HasPrefix(text, "[") && json.Valid([]byte(text)) && decodeNumbers([]byte(text), &list) == nil {
+						x[k], item, changed = list, list, true
+					}
+				}
+				visit(item)
+			}
+		case []any:
+			for _, item := range x {
+				visit(item)
+			}
+		}
+	}
+	visit(root)
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // conclusionTableIssue 在补空格与截断列之前校验提交。标量列表会被规范成许多单列行，
