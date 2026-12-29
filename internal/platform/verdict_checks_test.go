@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -401,5 +402,53 @@ func TestStatementKeywordNamesOtherObject(t *testing.T) {
 		if len(failures) != tc.failures {
 			t.Errorf("%s: %+v", name, failures)
 		}
+	}
+}
+
+// TestSilentGapsWithoutRecord 编排没有登记缺口时，撰写者自行加上的数据不足说明也要删去；有数值的句子与不谈数据的结论保留。
+func TestSilentGapsWithoutRecord(t *testing.T) {
+	handler := func(rule, text string) *ruleConfigMCPHandler {
+		job := planJob(2)
+		job.design = text
+		job.optimization.LogicCards[0].Instruction = rule
+		h := newRuleConfigMCPHandler(job)
+		h.design = &design.Design{}
+		return h
+	}
+	const rule = "市场费用降低时输出「利润增量主要来自市场费用降低，需关注其持续性」。"
+	const note = `<span class="muted">费用率分支中「利润增量主要来自市场费用降低」一项，因现有数据不含市场费用，暂无法判定。</span>`
+	const mixed = "海外：收入同比-3%；大区明细当前无符合要求的记录，海外收入结构无法进一步下钻。"
+	for name, tc := range map[string]struct {
+		h    *ruleConfigMCPHandler
+		want []string
+	}{
+		"规则要求静默": {handler(rule+"未命中时零文字。", "输出判定文案"), []string{"毛利率↓5%", mixed, "华东无法达成目标"}},
+		"整个单元静默": {handler(rule, "未命中的规则不输出任何文字"), []string{"毛利率↓5%", "海外：收入同比-3%", "华东无法达成目标"}},
+		"没有要求静默": {handler(rule, "输出判定文案"), []string{"毛利率↓5%", note, mixed, "华东无法达成目标"}},
+	} {
+		report := &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "bullets", Items: []string{"毛利率↓5%", note, mixed, "华东无法达成目标"}}}}
+		if tc.h.dropSilentGaps(report); !slices.Equal(report.Sections[0].Items, tc.want) {
+			t.Errorf("%s: %q", name, report.Sections[0].Items)
+		}
+	}
+}
+
+// TestNoEmptyBrackets 去掉对象名后不留下空括号作关键词；早先留下的不要求写出，结论中的空括号去掉。
+func TestNoEmptyBrackets(t *testing.T) {
+	merged := engine.MergeObjectStatements([]engine.StatementAssertion{{Kind: engine.StatementKind, DatasetID: "d1", Description: "写【国内】降幅",
+		Objects: []engine.StatementObject{{Name: "国内"}}, Keywords: []string{"【国内】", "毛利率↓"}}})
+	if got := merged[0].Keywords; !slices.Equal(got, []string{"毛利率↓"}) {
+		t.Fatalf("%q", got)
+	}
+	in := conclusionDatasetInput{ID: "d1", Dataset: "d1", Name: "毛利率", Columns: []engine.Column{{Field: "name", Type: "string"}}, Rows: []body{{"name": "国内"}}}
+	cards := []logicCardRef{{ID: "L1", Datasets: []string{"d1"}, StatementSource: "polish", Statements: []engine.StatementAssertion{{ID: "s1", Kind: engine.StatementKind, DatasetID: "d1",
+		Description: "降幅", Objects: []engine.StatementObject{{Name: "国内"}}, Keywords: []string{"【】", "毛利率↓"}}}}}
+	report := &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "bullets", Items: []string{"【国内】【】毛利率↓5%"}}}}
+	tidyAmounts(report, &numberLedger{}, amountStyle{})
+	if got := report.Sections[0].Items[0]; got != "【国内】毛利率↓5%" {
+		t.Fatal(got)
+	}
+	if _, failures, _ := checkConclusionStatements(cards, &statementScope{inputs: map[string]conclusionDatasetInput{"d1": in}}, report); len(failures) != 0 {
+		t.Fatalf("%+v", failures)
 	}
 }

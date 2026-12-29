@@ -33,6 +33,8 @@ func gapPhrases(basis string) []string {
 var (
 	// gapNoteText 匹配交代为什么写不出内容的说法，例如「缺少成本字段，无法计算」。
 	gapNoteText = regexp.MustCompile(`缺少|暂缺|暂无|无法|未命中|没有命中|未提供|未出现|不涉及|没有[^，。；]{0,12}(?:数据|字段|对象)`)
+	// dataExcuse 匹配以数据不足为由写不出内容的说法。编排没有登记缺口时只认这类说法，避免误删「华东无法达成目标」这样的结论。
+	dataExcuse = regexp.MustCompile(`(?:数据|数据集|字段)[^，。；]{0,10}(?:不含|缺少|缺失|未提供|没有)|(?:缺少|没有|未提供|不含)[^，。；]{0,16}(?:数据|字段|明细|记录)|(?:无法|不能|未能)[^，。；]{0,6}(?:判定|判断|核对|计算|下钻|确定|评估|验证)`)
 	// trailingNote 匹配句末括注，其中的编号不算数值，例如「（O4）」。
 	trailingNote = regexp.MustCompile(`\s*[（(][^（）()]*[)）]\s*$`)
 )
@@ -46,23 +48,30 @@ func onlyGapNote(sentence string) bool {
 // gapNoteAsked 匹配作者在设计思路中要求注明缺少内容的说法，例如「缺少数据时标注暂缺」。
 var gapNoteAsked = regexp.MustCompile(`暂缺|暂无|(?:注明|说明|标注)[^。；;\n]{0,8}(?:缺|无数据|没有数据)`)
 
+// silentScope 返回要求静默的范围：设计思路约束整个单元时 everywhere 为 true，rules 是各自要求静默的规则文字。
+// 作者要求在正文注明缺口时，一律照写，两者都为空。
+func (h *ruleConfigMCPHandler) silentScope() (everywhere bool, rules []string) {
+	text := simplify(h.job.design)
+	if gapNoteAsked.MatchString(text) {
+		return false, nil
+	}
+	for _, card := range h.chainCardRefs() {
+		if silentRule.MatchString(card.Card.Instruction) {
+			rules = append(rules, designKey(card.Card.Instruction))
+		}
+	}
+	return silentRule.MatchString(text), rules
+}
+
 // splitGaps 把设计中的缺口分为规则要求静默的与需要说明的。缺口的原文出现在要求静默的规则中即为静默；
 // 设计思路本身要求静默（「未命中的规则不输出任何文字」）时，约束整个单元，全部缺口都不写。
 func (h *ruleConfigMCPHandler) splitGaps() (silent, open []design.Gap) {
 	if h.design == nil || len(h.design.Unmet) == 0 {
 		return nil, nil
 	}
-	// 作者要求在正文注明缺口时，一律照写。
-	noted := gapNoteAsked.MatchString(simplify(h.job.design))
-	everywhere := !noted && silentRule.MatchString(simplify(h.job.design))
-	var rules []string
-	for _, card := range h.chainCardRefs() {
-		if silentRule.MatchString(card.Card.Instruction) {
-			rules = append(rules, designKey(card.Card.Instruction))
-		}
-	}
+	everywhere, rules := h.silentScope()
 	for _, gap := range h.design.Unmet {
-		quiet := everywhere || !noted && slices.ContainsFunc(gapPhrases(gap.Basis), func(phrase string) bool {
+		quiet := everywhere || slices.ContainsFunc(gapPhrases(gap.Basis), func(phrase string) bool {
 			return slices.ContainsFunc(rules, func(rule string) bool { return strings.Contains(rule, phrase) })
 		})
 		if quiet {
@@ -74,30 +83,38 @@ func (h *ruleConfigMCPHandler) splitGaps() (silent, open []design.Gap) {
 	return silent, open
 }
 
-// dropSilentGaps 从结论中删去为静默缺口写的说明。只删整条都在交代缺少数据、没有数值、且与该缺口有关的文字；
+// dropSilentGaps 从结论中删去规则不允许写的缺口说明。只删没有数值、只交代写不出内容的句子，且须与登记的静默缺口有关，
+// 或以数据不足为由谈到要求静默的规则：编排漏记缺口时，撰写者会自行加上「现有数据不含市场费用，暂无法判定」。
 // 删后没有内容的板块一并去掉。全部内容都是这类说明时保留原样，结论不能为空。
 func (h *ruleConfigMCPHandler) dropSilentGaps(report *topicConclusionReport) {
 	silent, _ := h.splitGaps()
-	if len(silent) == 0 {
+	everywhere, rules := h.silentScope()
+	if len(silent) == 0 && !everywhere && len(rules) == 0 {
 		return
 	}
-	excuse := func(item string) bool {
-		text := simplify(stripConclusionInlineHTML(item))
-		for _, sentence := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("。；;\n", r) }) {
-			if strings.TrimSpace(sentence) != "" && !onlyGapNote(sentence) {
-				return false
-			}
+	excuse := func(sentence string) bool {
+		if !onlyGapNote(sentence) {
+			return false
 		}
-		return text != "" && slices.ContainsFunc(silent, func(gap design.Gap) bool {
-			return sharesPhrase(designKey(text), designKey(gap.Basis+gap.Reason), 4)
-		})
+		key := designKey(sentence)
+		if slices.ContainsFunc(silent, func(gap design.Gap) bool { return sharesPhrase(key, designKey(gap.Basis+gap.Reason), 4) }) {
+			return true
+		}
+		return dataExcuse.MatchString(sentence) && (everywhere || slices.ContainsFunc(rules, func(rule string) bool { return sharesPhrase(key, rule, 6) }))
 	}
 	removed := 0
 	var kept []topicConclusionBlock
 	for _, section := range report.Sections {
 		before := len(section.Items)
-		section.Items = slices.DeleteFunc(slices.Clone(section.Items), excuse)
-		removed += before - len(section.Items)
+		var items []string
+		for _, item := range section.Items {
+			rest, dropped := withoutSentences(item, excuse)
+			removed += dropped
+			if rest != "" || dropped == 0 {
+				items = append(items, rest)
+			}
+		}
+		section.Items = items
 		if before > 0 && len(section.Items) == 0 && len(section.Rows) == 0 {
 			continue
 		}
@@ -108,6 +125,45 @@ func (h *ruleConfigMCPHandler) dropSilentGaps(report *topicConclusionReport) {
 	}
 	report.Sections = kept
 	slog.Info("silent gaps removed from conclusion", "title", h.job.title, "items", removed)
+}
+
+// withoutSentences 删去一段文字中符合条件的句子，返回剩余文字与删去的句数。带行内标签的文字不拆开，
+// 只在每一句都符合时整段删去，以免留下不成对的标签。
+func withoutSentences(item string, drop func(string) bool) (string, int) {
+	var parts []string
+	from := 0
+	for i, r := range item {
+		if strings.ContainsRune("。；;\n", r) {
+			parts = append(parts, item[from:i+utf8.RuneLen(r)])
+			from = i + utf8.RuneLen(r)
+		}
+	}
+	parts = append(parts, item[from:])
+	var kept []string
+	dropped := 0
+	for _, part := range parts {
+		plain := strings.Trim(simplify(stripConclusionInlineHTML(part)), "。；; \n")
+		switch {
+		case plain == "":
+			// 只有标签或标点，跟随其他句子。
+			kept = append(kept, part)
+		case drop(plain):
+			dropped++
+		default:
+			kept = append(kept, part)
+		}
+	}
+	if dropped == 0 {
+		return item, 0
+	}
+	rest := strings.TrimSpace(strings.Join(kept, ""))
+	if strings.Trim(stripConclusionInlineHTML(rest), "。；; \n") == "" {
+		return "", dropped
+	}
+	if strings.Contains(item, "<") {
+		return item, 0
+	}
+	return strings.TrimRight(rest, "；; "), dropped
 }
 
 // sharesPhrase 判断两段文字是否有至少 n 个字的相同片段。

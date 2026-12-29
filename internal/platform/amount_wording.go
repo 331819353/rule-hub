@@ -251,6 +251,10 @@ func tidyAmounts(report *topicConclusionReport, l *numberLedger, style amountSty
 				}
 				return arrowMinus.ReplaceAllString(m, "$1$2$3")
 			})
+			// 空的方头括号没有内容，不会是作者要的写法。
+			if rest := strings.ReplaceAll(*text, "【】", ""); strings.TrimSpace(rest) != "" {
+				*text = rest
+			}
 		}
 	}
 }
