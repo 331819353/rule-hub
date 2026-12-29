@@ -44,7 +44,8 @@ type conclusionQuery struct {
 	ResultID string `json:"resultId"`
 	Page     *int   `json:"page"`
 	PageSize *int   `json:"pageSize"`
-	// Refresh 只用于结论：不直接读取成品，先按最新数据核对，有变化时重新撰写。
+	// Refresh 只用于结论：调用方主动要求重新生成，按最新数据重新撰写，数据没有变化时也不沿用成品。
+	// 后台核对成品的任务也带此标记，但数据没有变化时沿用成品。
 	Refresh bool `json:"refresh"`
 }
 
@@ -473,13 +474,14 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		design := s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic)
 		if ref.key != "" {
 			dataDigest = productDigest(unitOutcomes, design)
-			reused = product.reusable(dataDigest)
+			// 后台核对（warm）只在数据变化时重写，调用方主动刷新则一律重写。
+			reused = product.reusable(dataDigest, input.Refresh && !warm)
 		}
 		composeCtx := streamCtx
 		if sse != nil {
 			composeCtx = withConclusionStatusSink(streamCtx, sse)
 		}
-		// 加工结果与撰写成品时相同，沿用成品，不调用模型。
+		// 加工结果与撰写成品时相同，且不是调用方主动刷新：沿用成品，不调用模型。
 		if !reused {
 			report, err = s.composeCompiled(composeCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "", func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
 				return s.synthesizeTopicFromUnits(withOutputPlan(ctx, topic.frozenOutputPlan()), topicMeta, topic.Name, design, units)

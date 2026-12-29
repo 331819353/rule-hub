@@ -122,7 +122,7 @@ func TestReleaseStorage(t *testing.T) {
 	ref := productRef{tenant: id, service: "svc", topic: "p", keyID: keyID, version: 1, key: "k", request: conclusionQuery{Params: map[string]any{"year": "2026"}}}
 	s.saveProduct(ctx, ref, conclusionPayload{Title: "结论", Sections: []topicConclusionBlock{{Heading: "h", Layout: "paragraphs", Items: []string{"x"}}}}, "d1", nil, false)
 	product, err := s.loadProduct(ctx, ref)
-	if err != nil || product == nil || !product.fresh(time.Now()) || !product.reusable("d1") {
+	if err != nil || product == nil || !product.fresh(time.Now()) || !product.reusable("d1", false) || product.reusable("d1", true) {
 		t.Fatalf("product = %+v, %v", product, err)
 	}
 	if _, err := db.Exec(ctx, "UPDATE rulehub_release_products SET verified_at=now()-interval '2 hours' WHERE tenant_id=$1", id); err != nil {

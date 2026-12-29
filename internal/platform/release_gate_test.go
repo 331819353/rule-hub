@@ -123,7 +123,7 @@ func TestReleaseProductReuse(t *testing.T) {
 	if !p.fresh(now) || p.fresh(now.Add(time.Hour)) || (*releaseProduct)(nil).fresh(now) {
 		t.Error("freshness is wrong")
 	}
-	if !p.reusable("x") || p.reusable("y") || (&releaseProduct{digest: "x", degraded: "d"}).reusable("x") {
+	if !p.reusable("x", false) || p.reusable("y", false) || (&releaseProduct{digest: "x", degraded: "d"}).reusable("x", false) {
 		t.Error("reuse is wrong")
 	}
 	down := issue(503, "SOURCE_UNAVAILABLE", "x", "")
@@ -135,5 +135,19 @@ func TestReleaseProductReuse(t *testing.T) {
 	}
 	if _, ok := p.fallback(t.Context(), denied(), now); ok {
 		t.Error("a denied call must not fall back")
+	}
+}
+
+// TestRegenerateRewrites 调用方主动重新生成时，数据没有变化也不沿用成品；后台核对仍然沿用。
+func TestRegenerateRewrites(t *testing.T) {
+	p := &releaseProduct{digest: "x"}
+	if p.reusable("x", true) {
+		t.Fatal("主动重新生成不应沿用成品")
+	}
+	if !p.reusable("x", false) {
+		t.Fatal("后台核对在数据没有变化时应沿用成品")
+	}
+	if (*releaseProduct)(nil).reusable("x", false) {
+		t.Fatal("没有成品时不能沿用")
 	}
 }

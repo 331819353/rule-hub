@@ -391,7 +391,7 @@ func (h *publicMCPHandler) tools() []mcpToolDefinition {
 					"sectionCode": str("只调用主题中的一个章节，取自该主题的说明书，仅用于主题"),
 					"datasetId":   str("只使用所选章节中的一个数据集，仅用于主题，须同时指定 sectionCode"),
 					"resultId":    resultID, "page": page, "pageSize": size,
-					"refresh":        body{"type": "boolean", "description": "要求按最新数据核对结论，不直接使用已有成品，仅用于结论"},
+					"refresh":        body{"type": "boolean", "description": "按最新数据重新撰写结论，不使用已有成品；数据没有变化时也会重写，耗时较长，仅用于结论"},
 					"async":          body{"type": "boolean", "description": "数据与图形卡片也改用后台任务。数据量大、曾经超时的对象使用；结论始终如此"},
 					"includeHtml":    html,
 					"serviceVersion": integer(1, 1<<31-1, "发行版编号，省略时使用授权的发行版"),

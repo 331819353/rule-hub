@@ -157,8 +157,10 @@ func (p *releaseProduct) fresh(now time.Time) bool {
 }
 
 // reusable 判断加工结果与撰写时相同，可以沿用。使用过备用结论的成品在核对时重新撰写，争取恢复为完整结论。
-func (p *releaseProduct) reusable(digest string) bool {
-	return p != nil && p.degraded == "" && p.digest == digest
+// rewrite 表示调用方主动要求重新生成：即使数据没有变化也不沿用，否则每次得到的都是同一份结论。
+// 后台核对同样带 refresh，但只在数据有变化时重写，由调用处按任务来源区分。
+func (p *releaseProduct) reusable(digest string, rewrite bool) bool {
+	return !rewrite && p != nil && p.degraded == "" && p.digest == digest
 }
 
 // fallback 在数据源暂时不可用时给出已有成品，并在末尾写明依据的数据时间；成品过旧或错误与数据源无关时返回假。
@@ -246,7 +248,8 @@ type jobWriter interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// enqueueProductJob 登记一个生成或核对成品的任务。refresh 使任务不直接读取已有成品。
+// enqueueProductJob 登记一个生成或核对成品的任务。refresh 使任务不直接读取已有成品；
+// 任务来源为 jobPurposeProduct，数据没有变化时仍沿用成品，不重新撰写。
 func enqueueProductJob(ctx context.Context, db jobWriter, tenant, topic, service, keyID string, release int, input conclusionQuery) error {
 	payload, err := json.Marshal(body{"params": input.Params, "sectionCode": input.SectionCode, "datasetId": input.DatasetID, "refresh": true})
 	if err != nil {
