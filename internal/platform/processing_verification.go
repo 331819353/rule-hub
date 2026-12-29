@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"regexp"
 	"slices"
@@ -233,7 +234,11 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				continue
 			}
 			if nulls, ok := step.Detail["nullRows"].(int); ok && float64(nulls)/float64(step.InputRows) > derivedNullWarningRatio {
-				report.warn("DERIVED_MOSTLY_NULL", step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步派生字段「%v」有 %d/%d 行为空，请检查表达式引用的字段。", p.ID, step.Index, step.Detail["field"], nulls, step.InputRows))
+				hint := ""
+				if expr, _ := step.Detail["expr"].(string); expr != "" && nulls == step.InputRows {
+					hint = "expr 只计算数值，引用文字字段（如名称）时结果为空；要按条件取文字请改用 derive 的 cases，value 写「{字段}」。"
+				}
+				report.warn("DERIVED_MOSTLY_NULL", step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步派生字段「%v」有 %d/%d 行为空，请检查表达式引用的字段。%s", p.ID, step.Index, step.Detail["field"], nulls, step.InputRows, hint))
 			}
 		}
 	}
@@ -310,6 +315,11 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 						if other := uncheckableFilter(card.ID, p, cards, scopes[ds]); other != "" {
 							results[i].Status = assertionNotApplicable
 							results[i].Detail = fmt.Sprintf("结果还经过规则 %s 的筛选，该规则没有可逐行核对的条件，无法判断完整性与合计", other)
+						}
+					}
+					if a.Kind == engine.AssertionCovers && results[i].Status == assertionFailed {
+						if detail := splitCoverage(a, in, p, impls, processedByID, assertionScope(card.ID, p, scopes[ds])); detail != "" {
+							results[i].Status, results[i].Detail = assertionPassed, detail
 						}
 					}
 					if a.Kind == engine.AssertionTotal && results[i].Status == assertionFailed {
@@ -475,6 +485,86 @@ func missingCalculation(opt *engine.RuleOptimization, report *verificationReport
 // ruleRefs 拆出一步标注的全部规则编号：组合算子一步可以实现多条规则，写作「L1、L2」。
 func ruleRefs(text string) []string {
 	return strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("、,，;； ", r) })
+}
+
+// splitCoverage 核对拆开计算再合并的结果：同一批源行分成互不重叠的几份（如五个区域一份、其余构成一份），
+// 分别汇总后合并到同一份结果时，单独一份不含全部行并不是漏取。各份合起来取全、且都进入了合并后的结果时
+// 返回说明，否则返回空，仍按遗漏处理。与 p 有重叠行的一份（如用作分母的全量合计）不能用来补足 p，避免掩盖真正的漏行。
+func splitCoverage(a engine.RuleAssertion, src conclusionDatasetInput, p *processedDataset, impls []*processedDataset,
+	byID map[string]*processedDataset, scope func(row int) bool) string {
+	if p.BeforeGroupFilter != nil || truncatedSteps(p.Steps) {
+		return ""
+	}
+	rowsOf := func(d *processedDataset) map[int]bool {
+		out := map[int]bool{}
+		for _, lineage := range d.Lineage {
+			for _, r := range lineage {
+				out[r] = true
+			}
+		}
+		return out
+	}
+	own := rowsOf(p)
+	for _, merged := range impls {
+		parts := upstreamOf(merged, byID)
+		if merged.ID == p.ID || !parts[p.ID] {
+			continue
+		}
+		reached, together := rowsOf(merged), maps.Clone(own)
+		var names []string
+		for id := range parts {
+			part := byID[id]
+			if id == p.ID || part == nil || part.Source != p.Source {
+				continue
+			}
+			rows := rowsOf(part)
+			overlaps := false
+			for r := range rows {
+				overlaps = overlaps || own[r]
+			}
+			if overlaps || len(rows) == 0 {
+				continue
+			}
+			maps.Copy(together, rows)
+			names = append(names, id)
+		}
+		lost := false
+		for r := range together {
+			lost = lost || !reached[r]
+		}
+		if len(names) == 0 || lost {
+			continue
+		}
+		whole := *p
+		whole.Lineage = [][]int{slices.Sorted(maps.Keys(together))}
+		if res := evaluateAssertionWithin(a, src, &whole, scope); res.Status == assertionPassed {
+			slices.Sort(names)
+			return fmt.Sprintf("与 %s 分开计算后合并为 %s，%s", strings.Join(names, "、"), merged.ID, res.Detail)
+		}
+	}
+	return ""
+}
+
+// upstreamOf 返回结果直接或间接用到的加工结果编号：步骤的输入，以及关联进来的结果。
+func upstreamOf(p *processedDataset, byID map[string]*processedDataset) map[string]bool {
+	out := map[string]bool{}
+	var visit func(p *processedDataset)
+	visit = func(p *processedDataset) {
+		ids := []string{p.Input}
+		for _, step := range expandSteps(p.Steps) {
+			if with, _ := step.Detail["with"].(string); step.Op == "join" {
+				ids = append(ids, with)
+			}
+		}
+		for _, id := range ids {
+			if next := byID[id]; next != nil && !out[id] {
+				out[id] = true
+				visit(next)
+			}
+		}
+	}
+	visit(p)
+	return out
 }
 
 // implementations returns the active processed datasets over the source
