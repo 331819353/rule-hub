@@ -176,7 +176,7 @@ func (p *releaseProduct) fallback(ctx context.Context, err error, now time.Time)
 }
 
 // warmRelease 在发布事务中登记生成成品的任务，提交后由后台执行：默认参数，加上旧发行版近期用到的参数组合。
-// 每组数据授权只生成一次；参数不完整或凭据未授权该发行版的组合跳过，由首次调用生成。
+// 同一主题一次只执行一个任务，其余组合依次接续。每组数据授权只生成一次；参数不完整或凭据未授权该发行版的组合跳过，由首次调用生成。
 func (s *Server) warmRelease(rq *request, topicCode string, service *object, release *version) error {
 	ctx := rq.r.Context()
 	if s.skillAgent() == nil || s.store.db == nil || rq.tx == nil {
@@ -206,6 +206,7 @@ func (s *Server) warmRelease(rq *request, topicCode string, service *object, rel
 		return err
 	}
 	seen := map[string]bool{}
+	var tasks []productTask
 	for _, key := range keys {
 		access, _, granted, _, err := key.access(rq, rq.tenant, topicCode, "conclusion-services", release.Version)
 		if err != nil || granted.Version != release.Version {
@@ -235,68 +236,170 @@ func (s *Server) warmRelease(rq *request, topicCode string, service *object, rel
 				continue
 			}
 			seen[id] = true
-			if err := enqueueProductJob(ctx, rq.tx, rq.tenant.ID, topicCode, service.Code, key.ID, release.Version, input); err != nil {
+			task, err := newProductTask(key.ID, release.Version, input)
+			if err != nil {
 				return err
 			}
+			tasks = append(tasks, task)
 		}
 	}
-	return nil
+	return replaceProductJobs(ctx, rq.tx, rq.tenant.ID, topicCode, service.Code, tasks)
 }
 
-// jobWriter 是登记任务所需的数据库接口，事务与连接池都满足。
-type jobWriter interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+// productTask 是一份待生成或核对的成品：以哪个 Key 的身份、对哪个发行版、按什么参数执行。
+type productTask struct {
+	KeyID   string          `json:"keyId"`
+	Release int             `json:"release"`
+	Payload json.RawMessage `json:"payload"`
 }
 
-// enqueueProductJob 登记一个生成或核对成品的任务。refresh 使任务不直接读取已有成品；
+// newProductTask 组成一份成品任务。refresh 使任务不直接读取已有成品；
 // 任务来源为 jobPurposeProduct，数据没有变化时仍沿用成品，不重新撰写。
-func enqueueProductJob(ctx context.Context, db jobWriter, tenant, topic, service, keyID string, release int, input conclusionQuery) error {
+func newProductTask(keyID string, release int, input conclusionQuery) (productTask, error) {
 	payload, err := json.Marshal(body{"params": input.Params, "sectionCode": input.SectionCode, "datasetId": input.DatasetID, "refresh": true})
+	return productTask{KeyID: keyID, Release: release, Payload: payload}, err
+}
+
+// productQueueLock 是登记成品任务的事务级咨询锁编号。发版与后台登记都先取得它，
+// 多个实例同时登记时也不会为同一主题各建一个任务。
+const productQueueLock = 7230418851
+
+// insertProductJob 登记一个成品任务，其余任务记在 followups 中，由 refreshProducts 在它结束后逐个接续。
+// 调用方须已持有 productQueueLock，并确认该主题没有未结束的成品任务。
+func insertProductJob(ctx context.Context, tx pgx.Tx, tenant, topic, service string, tasks []productTask) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	rest, err := json.Marshal(append([]productTask{}, tasks[1:]...))
 	if err != nil {
 		return err
 	}
-	var id string
-	return db.QueryRow(ctx, `INSERT INTO rulehub_agent_jobs(job_id,key_id,scope_id,topic_code,operation,service_code,service_version,payload,payload_digest,purpose)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING job_id`, "job_"+randomToken(), keyID, tenant, topic, string(outputConclusions), service, release,
-		json.RawMessage(payload), jsonDigest(payload), jobPurposeProduct).Scan(&id)
+	_, err = tx.Exec(ctx, `INSERT INTO rulehub_agent_jobs(job_id,key_id,scope_id,topic_code,operation,service_code,service_version,payload,payload_digest,purpose,followups)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, "job_"+randomToken(), tasks[0].KeyID, tenant, topic, string(outputConclusions), service, tasks[0].Release,
+		tasks[0].Payload, jsonDigest(tasks[0].Payload), jobPurposeProduct, json.RawMessage(rest))
+	return err
 }
 
-// refreshProducts 为近期用到、即将超过直接读取期限的成品登记核对任务。refresh_at 防止多个实例重复登记，
-// 也使失败的核对间隔一段时间后才再次尝试。
+// replaceProductJobs 在发版时登记该主题的成品任务，取代旧发行版尚未开始的任务。
+// 正在执行的任务不中断，新任务接在它之后，因此同一主题始终只有一个未结束的任务。
+func replaceProductJobs(ctx context.Context, tx pgx.Tx, tenant, topic, service string, tasks []productTask) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", productQueueLock); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM rulehub_agent_jobs WHERE scope_id=$1 AND topic_code=$2 AND purpose=$3 AND status='queued'", tenant, topic, jobPurposeProduct); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE rulehub_agent_jobs SET followups='[]' WHERE scope_id=$1 AND topic_code=$2 AND purpose=$3 AND followups<>'[]'", tenant, topic, jobPurposeProduct); err != nil {
+		return err
+	}
+	all, err := json.Marshal(tasks)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE rulehub_agent_jobs SET followups=$4 WHERE job_id=(SELECT job_id FROM rulehub_agent_jobs
+		WHERE scope_id=$1 AND topic_code=$2 AND purpose=$3 AND status='running' AND expires_at>now() ORDER BY available_at DESC LIMIT 1) AND status='running'`,
+		tenant, topic, jobPurposeProduct, json.RawMessage(all))
+	if err != nil || tag.RowsAffected() > 0 {
+		return err
+	}
+	return insertProductJob(ctx, tx, tenant, topic, service, tasks)
+}
+
+// refreshProducts 为没有未结束任务的主题登记下一个成品任务，每个主题一次只登记一个：
+// 先接续发版时留下的参数组合，再选近期用到、最久没有核对且即将超过直接读取期限的成品。
+// 每分钟以及每个成品任务结束后执行。refresh_at 使失败的核对间隔一段时间后才再次尝试，期间先处理其他成品。
 func (s *Server) refreshProducts(ctx context.Context) error {
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `UPDATE rulehub_release_products p SET refresh_at=now() WHERE (tenant_id,service_code,release_version,product_key) IN (
-		SELECT tenant_id,service_code,release_version,product_key FROM rulehub_release_products
-		WHERE last_used_at>now()-$1::interval AND verified_at<now()-$2::interval AND (refresh_at IS NULL OR refresh_at<now()-$2::interval)
-			AND EXISTS (SELECT 1 FROM rulehub_api_keys k WHERE k.key_id=rulehub_release_products.key_id AND k.revoked_at IS NULL)
-		ORDER BY verified_at LIMIT 50 FOR UPDATE SKIP LOCKED)
-		RETURNING tenant_id,topic_code,service_code,key_id,release_version,request`, productActiveSpan, productRefreshAge)
+	// 其他实例或发版正在登记时直接结束，下一次再处理。
+	var locked bool
+	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock($1)", productQueueLock).Scan(&locked); err != nil || !locked {
+		return err
+	}
+	// 旧版本会为同一主题重复登记，只留最早的一个；被移除的成品到期后会重新选中。
+	tag, err := tx.Exec(ctx, `DELETE FROM rulehub_agent_jobs j WHERE purpose=$1 AND status='queued' AND EXISTS (SELECT 1 FROM rulehub_agent_jobs o
+		WHERE o.scope_id=j.scope_id AND o.topic_code=j.topic_code AND o.purpose=$1 AND o.expires_at>now()
+			AND (o.status='running' OR o.status='queued' AND (o.available_at,o.job_id)<(j.available_at,j.job_id)))`, jobPurposeProduct)
 	if err != nil {
 		return err
 	}
+	if n := tag.RowsAffected(); n > 0 {
+		slog.InfoContext(ctx, "duplicate product jobs removed", "count", n)
+	}
 	type due struct {
-		tenant, topic, service, key string
-		release                     int
-		request                     json.RawMessage
+		tenant, topic, service string
+		tasks                  []productTask
+	}
+	rows, err := tx.Query(ctx, `UPDATE rulehub_agent_jobs j SET followups='[]' FROM (
+		SELECT DISTINCT ON (scope_id,topic_code) job_id,followups FROM rulehub_agent_jobs d
+		WHERE purpose=$1 AND status IN ('succeeded','failed') AND followups<>'[]' AND NOT EXISTS (SELECT 1 FROM rulehub_agent_jobs o
+			WHERE o.scope_id=d.scope_id AND o.topic_code=d.topic_code AND o.purpose=$1 AND o.status IN ('queued','running') AND o.expires_at>now())
+		ORDER BY scope_id,topic_code,expires_at DESC) d WHERE j.job_id=d.job_id
+		RETURNING j.scope_id,j.topic_code,j.service_code,d.followups`, jobPurposeProduct)
+	if err != nil {
+		return err
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (due, error) {
 		var d due
-		err := row.Scan(&d.tenant, &d.topic, &d.service, &d.key, &d.release, &d.request)
+		var raw json.RawMessage
+		if err := row.Scan(&d.tenant, &d.topic, &d.service, &raw); err != nil {
+			return d, err
+		}
+		return d, json.Unmarshal(raw, &d.tasks)
+	})
+	if err != nil {
+		return err
+	}
+	for _, d := range items {
+		// 登记之后被删除的 Key 不再有对应记录，跳过它的任务。
+		var keys []string
+		if err := tx.QueryRow(ctx, "SELECT coalesce(array_agg(key_id),'{}') FROM rulehub_api_keys WHERE revoked_at IS NULL").Scan(&keys); err != nil {
+			return err
+		}
+		tasks := slices.DeleteFunc(d.tasks, func(t productTask) bool { return !slices.Contains(keys, t.KeyID) })
+		if err := insertProductJob(ctx, tx, d.tenant, d.topic, d.service, tasks); err != nil {
+			return err
+		}
+	}
+	rows, err = tx.Query(ctx, `UPDATE rulehub_release_products SET refresh_at=now() WHERE (tenant_id,service_code,release_version,product_key) IN (
+		SELECT tenant_id,service_code,release_version,product_key FROM (
+			SELECT DISTINCT ON (tenant_id,topic_code) tenant_id,service_code,release_version,product_key,verified_at FROM rulehub_release_products p
+			WHERE last_used_at>now()-$1::interval AND verified_at<now()-$2::interval AND (refresh_at IS NULL OR refresh_at<now()-$2::interval)
+				AND EXISTS (SELECT 1 FROM rulehub_api_keys k WHERE k.key_id=p.key_id AND k.revoked_at IS NULL)
+				AND NOT EXISTS (SELECT 1 FROM rulehub_agent_jobs o WHERE o.scope_id=p.tenant_id AND o.topic_code=p.topic_code AND o.purpose=$3
+					AND o.status IN ('queued','running') AND o.expires_at>now())
+			ORDER BY tenant_id,topic_code,verified_at) d ORDER BY verified_at LIMIT 50)
+		RETURNING tenant_id,topic_code,service_code,key_id,release_version,request`, productActiveSpan, productRefreshAge, jobPurposeProduct)
+	if err != nil {
+		return err
+	}
+	items, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (due, error) {
+		var d due
+		var key string
+		var release int
+		var request json.RawMessage
+		if err := row.Scan(&d.tenant, &d.topic, &d.service, &key, &release, &request); err != nil {
+			return d, err
+		}
+		var input conclusionQuery
+		if json.Unmarshal(request, &input) != nil {
+			return d, nil
+		}
+		task, err := newProductTask(key, release, input)
+		d.tasks = []productTask{task}
 		return d, err
 	})
 	if err != nil {
 		return err
 	}
 	for _, d := range items {
-		var input conclusionQuery
-		if json.Unmarshal(d.request, &input) != nil {
-			continue
-		}
-		if err := enqueueProductJob(ctx, tx, d.tenant, d.topic, d.service, d.key, d.release, input); err != nil {
+		if err := insertProductJob(ctx, tx, d.tenant, d.topic, d.service, d.tasks); err != nil {
 			return err
 		}
 	}
@@ -330,8 +433,12 @@ func (s *Server) productStatus(rq *request, topicCode, serviceCode string) (map[
 		return nil, err
 	}
 	var status string
-	rows, err = rq.tx.Query(ctx, `SELECT service_version,CASE WHEN status='failed' THEN 'failed' ELSE 'pending' END,count(*) FROM rulehub_agent_jobs
-		WHERE scope_id=$1 AND topic_code=$2 AND service_code=$3 AND purpose=$4 AND status<>'succeeded' AND expires_at>now() GROUP BY 1,2`,
+	// 尚未轮到的参数组合记在 followups 中，同样计入正在生成的数量。
+	rows, err = rq.tx.Query(ctx, `WITH jobs AS (SELECT service_version,status,followups FROM rulehub_agent_jobs
+		WHERE scope_id=$1 AND topic_code=$2 AND service_code=$3 AND purpose=$4 AND expires_at>now())
+		SELECT version,state,count(*) FROM (
+			SELECT service_version AS version,CASE WHEN status='failed' THEN 'failed' ELSE 'pending' END AS state FROM jobs WHERE status<>'succeeded'
+			UNION ALL SELECT (f->>'release')::int,'pending' FROM jobs CROSS JOIN LATERAL jsonb_array_elements(followups) f) items GROUP BY 1,2`,
 		rq.tenant.ID, topicCode, serviceCode, jobPurposeProduct)
 	if err != nil {
 		return nil, err

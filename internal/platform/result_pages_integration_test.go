@@ -154,7 +154,7 @@ func TestDataServicePages(t *testing.T) {
 			t.Fatal(err)
 		}
 		rq := &request{tenant: view, tx: inner, w: httptest.NewRecorder(), apiKeyID: key.ID, apiTopicCode: code, apiTokenVersion: key.TokenVersion,
-			r: httptest.NewRequestWithContext(ctx, "POST", topicAPIPath(code)+"/"+string(output), strings.NewReader(payload))}
+			r: httptest.NewRequestWithContext(ctx, "POST", subjectAPIPath(code)+"/"+string(output), strings.NewReader(payload))}
 		rq.r.Header.Set("Content-Type", "application/json")
 		actor, service, release, _, err := key.access(rq, view, code, "conclusion-services", 0)
 		if err != nil {

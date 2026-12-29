@@ -361,3 +361,5 @@ CREATE TABLE IF NOT EXISTS rulehub_release_products (
 CREATE INDEX IF NOT EXISTS rulehub_release_products_used ON rulehub_release_products(last_used_at);
 -- purpose 区分调用方提交的任务与平台生成成品的任务，两者由不同的执行进程领取，互不占用。
 ALTER TABLE rulehub_agent_jobs ADD COLUMN IF NOT EXISTS purpose text NOT NULL DEFAULT 'call';
+-- 同一主题同时只有一个生成成品的任务，发版时其余待生成的参数组合记在这里，任务结束后逐个接续（见 release_products.go）。
+ALTER TABLE rulehub_agent_jobs ADD COLUMN IF NOT EXISTS followups jsonb NOT NULL DEFAULT '[]';

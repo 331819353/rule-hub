@@ -206,6 +206,14 @@ func (s *Server) workAgentJob(ctx context.Context, purpose string) error {
 	if err != nil {
 		return err
 	}
+	// 成品任务结束后立即登记该主题的下一个，不必等到下一分钟。
+	if purpose == jobPurposeProduct {
+		defer func() {
+			if err := s.refreshProducts(ctx); err != nil {
+				slog.Error("Release product refresh", "error", err)
+			}
+		}()
+	}
 	execCtx, cancel := context.WithTimeout(ctx, asyncStreamTimeout+15*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(execCtx, http.MethodPost, subjectAPIPath(j.topic)+"/"+url.PathEscape(j.operation)+"?serviceVersion="+strconv.Itoa(j.version), bytes.NewReader(j.payload))
