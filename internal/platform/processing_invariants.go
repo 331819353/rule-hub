@@ -194,11 +194,14 @@ var growthColumn = regexp.MustCompile(`同比|环比|增幅|增速|增长率|变
 // growthLimit 是增幅的合理上限（百分数）。超过时多为同期取错列，或两期单位不同而登记单位相同，平台无法从元数据发现。
 const growthLimit = 1000
 
+// ratioExpr 匹配算出比率的表达式。只有加减的「同比增量」是金额，不能按百分数判断大小。
+var ratioExpr = regexp.MustCompile(`/|\b(pct|growth)\s*\(`)
+
 // checkGrowthRange 提示幅度异常的增幅，请智能体核对同期取数与单位。基数很小时确实可能出现，因此只提示不阻止。
 func checkGrowthRange(p *processedDataset, step processedStepLog, report *verificationReport) {
 	field, _ := step.Detail["field"].(string)
 	expr, _ := step.Detail["expr"].(string)
-	if expr == "" || !growthColumn.MatchString(field) {
+	if !ratioExpr.MatchString(expr) || !growthColumn.MatchString(field) {
 		return
 	}
 	for i, row := range p.Rows {

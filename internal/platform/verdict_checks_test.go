@@ -452,3 +452,48 @@ func TestNoEmptyBrackets(t *testing.T) {
 		t.Fatalf("%+v", failures)
 	}
 }
+
+// TestSplitCoverage 同一批源行分成互不重叠的几份再合并，不算漏行；真正遗漏、只用全量合计作分母、或没有合并时仍判为遗漏。
+func TestSplitCoverage(t *testing.T) {
+	src := conclusionDatasetInput{ID: "d1", Rows: []body{{"n": "a"}, {"n": "b"}, {"n": "c"}}}
+	join := func(with string) []processedStepLog {
+		return []processedStepLog{{Op: "join", Detail: body{"with": with}}}
+	}
+	part := func(id, input string, steps []processedStepLog, rows ...int) *processedDataset {
+		return &processedDataset{ID: id, Input: input, Source: "d1", Steps: steps, Lineage: [][]int{rows}, InputSource: []int{1, 2, 3}}
+	}
+	covers := engine.RuleAssertion{ID: "a1", Kind: engine.AssertionCovers}
+	for name, tc := range map[string]struct {
+		all  []*processedDataset
+		want bool
+	}{
+		"分开后合并":    {[]*processedDataset{part("p1", "d1", nil, 1, 2), part("p2", "d1", nil, 3), part("p3", "p1", join("p2"), 1, 2, 3)}, true},
+		"合起来仍漏一行":  {[]*processedDataset{part("p1", "d1", nil, 1), part("p2", "d1", nil, 3), part("p3", "p1", join("p2"), 1, 3)}, false},
+		"全量只是分母":   {[]*processedDataset{part("p1", "d1", nil, 1, 2), part("p2", "d1", nil, 1, 2, 3), part("p3", "p1", join("p2"), 1, 2, 3)}, false},
+		"关联没有匹配":   {[]*processedDataset{part("p1", "d1", nil, 1, 2), part("p2", "d1", nil, 3), part("p3", "p1", join("p2"), 1, 2)}, false},
+		"两份各自没有合并": {[]*processedDataset{part("p1", "d1", nil, 1, 2), part("p2", "d1", nil, 3)}, false},
+	} {
+		byID := map[string]*processedDataset{}
+		for _, p := range tc.all {
+			byID[p.ID] = p
+		}
+		if evaluateAssertionWithin(covers, src, tc.all[0], nil).Status != assertionFailed {
+			t.Fatalf("%s: 单独一份应判为遗漏", name)
+		}
+		if got := splitCoverage(covers, src, tc.all[0], tc.all, byID, nil); (got != "") != tc.want {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// TestGrowthAmountIsNotRate 只做加减的「同比增量」是金额，数值再大也不提示增幅异常；相除得到的同比仍提示。
+func TestGrowthAmountIsNotRate(t *testing.T) {
+	for expr, want := range map[string]int{"{并购区增量} + {海尔海外增量}": 0, "{本期} - {同期}": 0, "({本期} - {同期}) / {同期} * 100": 1, "pct({本期}, {同期})": 1} {
+		p := &processedDataset{ID: "p1", Rows: []body{{"利润同比增量": json.Number("19900")}}}
+		report := &verificationReport{}
+		checkGrowthRange(p, processedStepLog{Detail: body{"field": "利润同比增量", "expr": expr}}, report)
+		if len(report.Warnings) != want {
+			t.Errorf("%s: %+v", expr, report.Warnings)
+		}
+	}
+}
