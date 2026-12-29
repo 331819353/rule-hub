@@ -46,13 +46,15 @@ func onlyGapNote(sentence string) bool {
 // gapNoteAsked 匹配作者在设计思路中要求注明缺少内容的说法，例如「缺少数据时标注暂缺」。
 var gapNoteAsked = regexp.MustCompile(`暂缺|暂无|(?:注明|说明|标注)[^。；;\n]{0,8}(?:缺|无数据|没有数据)`)
 
-// splitGaps 把设计中的缺口分为规则要求静默的与需要说明的。缺口的原文出现在要求静默的规则中即为静默。
+// splitGaps 把设计中的缺口分为规则要求静默的与需要说明的。缺口的原文出现在要求静默的规则中即为静默；
+// 设计思路本身要求静默（「未命中的规则不输出任何文字」）时，约束整个单元，全部缺口都不写。
 func (h *ruleConfigMCPHandler) splitGaps() (silent, open []design.Gap) {
 	if h.design == nil || len(h.design.Unmet) == 0 {
 		return nil, nil
 	}
 	// 作者要求在正文注明缺口时，一律照写。
 	noted := gapNoteAsked.MatchString(simplify(h.job.design))
+	everywhere := !noted && silentRule.MatchString(simplify(h.job.design))
 	var rules []string
 	for _, card := range h.chainCardRefs() {
 		if silentRule.MatchString(card.Card.Instruction) {
@@ -60,7 +62,7 @@ func (h *ruleConfigMCPHandler) splitGaps() (silent, open []design.Gap) {
 		}
 	}
 	for _, gap := range h.design.Unmet {
-		quiet := !noted && slices.ContainsFunc(gapPhrases(gap.Basis), func(phrase string) bool {
+		quiet := everywhere || !noted && slices.ContainsFunc(gapPhrases(gap.Basis), func(phrase string) bool {
 			return slices.ContainsFunc(rules, func(rule string) bool { return strings.Contains(rule, phrase) })
 		})
 		if quiet {

@@ -271,12 +271,51 @@ func TestSilentGaps(t *testing.T) {
 	if h.dropSilentGaps(only); len(only.Sections) != 1 {
 		t.Fatal("结论不能为空")
 	}
+	// 设计思路要求静默时约束整个单元，规则卡片没有重复这项要求也一样。
+	if silent, _ := handler(wording, "沉默原则：未命中的规则不输出任何文字").splitGaps(); len(silent) != 1 {
+		t.Fatal("设计思路要求静默时不写缺口")
+	}
 	for name, h := range map[string]*ruleConfigMCPHandler{
 		"规则没有要求静默": handler(wording, "输出判定文案"), "作者要求注明缺口": handler(wording+"未命中时零文字。", "缺少数据时注明暂缺"),
 	} {
 		report := sections()
 		if h.dropSilentGaps(report); len(report.Sections) != 2 {
 			t.Errorf("%s：缺口说明应保留", name)
+		}
+	}
+}
+
+// TestPlanDropsInvalidWaivers 写法无效的豁免只移除并说明，不中断执行，也不影响之后的执行；没有落实的规则仍会列出。
+func TestPlanDropsInvalidWaivers(t *testing.T) {
+	processSocket(t)
+	h := newProcessingPlanHandler(newRuleConfigMCPHandler(planJob(4)))
+	args := func(waivers string) json.RawMessage {
+		return json.RawMessage(strings.TrimSuffix(planArgs(planTotals), "}") + `,"waivers":[` + waivers + `]}`)
+	}
+	res := h.call(t.Context(), "run_processing_plan", args(`{"ruleRef":"L99","reason":"编号写错"},{"ruleRef":"L2","datasets":["不存在"],"reason":"数据集写错"},{"ruleRef":"L2","reason":""}`))
+	out := res.StructuredContent.(body)
+	if res.IsError || len(out["waiverNotes"].([]string)) != 3 || len(h.waivers) != 0 {
+		t.Fatalf("%v %+v", out, h.waivers)
+	}
+	if out["status"] != "failed" || !strings.Contains(fmt.Sprint(out["missing"]), "L2") {
+		t.Fatalf("没有落实的规则须照常列出：%v", out)
+	}
+	if out, ok := runPlan(h, planTotals, planLevels); !ok || out["status"] != "passed" {
+		t.Fatalf("改正后应能通过：%v", out)
+	}
+}
+
+// TestStatementNamesSingleRow 名称写成 {字段} 且只匹配到一行时，按该行的名称核对，不要求写出占位符本身。
+func TestStatementNamesSingleRow(t *testing.T) {
+	in := conclusionDatasetInput{ID: "d1", Dataset: "income", Name: "收入", Columns: []engine.Column{{Field: "entityName", Type: "string"}, {Field: "ylTb", Type: "decimal"}},
+		Rows: []body{{"entityName": "制冷", "ylTb": json.Number("-9")}}}
+	cards := []logicCardRef{{ID: "L1", Datasets: []string{"d1"}, StatementSource: "polish", Statements: []engine.StatementAssertion{{ID: "s1", Kind: engine.StatementKind, DatasetID: "d1",
+		Description: "负增长产业写降幅", Objects: []engine.StatementObject{{Name: "{entityName}"}}, Values: []engine.StatementValue{{Label: "降幅", Expr: "{ylTb}", Unit: "%", Signed: true}}}}}}
+	for text, want := range map[string]int{"国内：制冷-9%": 0, "国内：制冷-5%": 1} {
+		sc := &statementScope{inputs: map[string]conclusionDatasetInput{"d1": in}}
+		_, failures, _ := checkConclusionStatements(cards, sc, &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "paragraphs", Items: []string{text}}}})
+		if len(failures) != want || strings.Contains(fmt.Sprint(failures), "{entityName}") {
+			t.Errorf("%s: %+v", text, failures)
 		}
 	}
 }

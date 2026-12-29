@@ -491,10 +491,7 @@ func (h *processingPlanHandler) run(ctx context.Context, rawArgs json.RawMessage
 		h.log(ctx, plan, results, "errors", len(problems), started)
 		return mcpToolError(out)
 	}
-	notes, problem := h.applyWaivers(scratch)
-	if problem != "" {
-		return mcpToolError(body{"error": problem})
-	}
+	notes := h.applyWaivers(scratch)
 	h.last, h.built, h.ran = scratch, built, h.snapshot()
 	assignRoles(scratch.processed, h.ran)
 	report := scratch.runVerification()
@@ -986,24 +983,33 @@ func (h *processingPlanHandler) problemEntries(problems []planProblem) []body {
 	return out
 }
 
-// applyWaivers 把豁免写入执行状态。须在执行之后调用：计算规则是否已有结果决定豁免是否有效。
-func (h *processingPlanHandler) applyWaivers(scratch *ruleConfigMCPHandler) ([]string, string) {
-	var all []processingWaiver
-	for _, w := range h.waivers {
-		if len(w.Datasets) == 0 {
-			all = append(all, processingWaiver{RuleRef: w.RuleRef, Reason: w.Reason})
-			continue
+// applyWaivers 把豁免写入执行状态，返回说明。须在执行之后调用：计算规则是否已有结果决定豁免是否有效。
+// 写法无效的豁免（编号或数据集不存在、没有理由）从设计中移除并说明，不中断执行：留在设计中会使之后每次执行
+// 都因同一条豁免失败，智能体无从删除，最终没有结论。没有落实的规则仍由 missing 列出，核验不会因此放宽。
+func (h *processingPlanHandler) applyWaivers(scratch *ruleConfigMCPHandler) []string {
+	var notes []string
+	h.waivers = slices.DeleteFunc(slices.Clone(h.waivers), func(w planWaiver) bool {
+		scope := []string{""}
+		if len(w.Datasets) > 0 {
+			ids, problem := h.scopeIDs(w.Datasets)
+			if problem != "" {
+				notes = append(notes, fmt.Sprintf("对 %s 的豁免无效，已移除：%s。", w.RuleRef, problem))
+				return true
+			}
+			scope = ids
 		}
-		ids, problem := h.scopeIDs(w.Datasets)
-		if problem != "" {
-			return nil, "waivers：" + problem
-		}
-		for _, id := range ids {
+		all := make([]processingWaiver, 0, len(scope))
+		for _, id := range scope {
 			all = append(all, processingWaiver{RuleRef: w.RuleRef, DatasetID: id, Reason: w.Reason})
 		}
-	}
-	notes, problem := scratch.recordWaivers(all)
-	return slices.Compact(notes), problem
+		said, problem := scratch.recordWaivers(all)
+		notes = append(notes, said...)
+		if problem != "" {
+			notes = append(notes, fmt.Sprintf("对 %s 的豁免无效，已移除：%s。", w.RuleRef, problem))
+		}
+		return problem != ""
+	})
+	return slices.Compact(notes)
 }
 
 // waived 返回判断规则在数据集上是否已豁免的函数。scratch 为 nil（设计还没有执行）时按提交的豁免判断。

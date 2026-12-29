@@ -1204,10 +1204,11 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 	// stands for each of them (「{LINENAME}」 over every production line,
 	// 「分行」 over every branch row): it becomes one object per row, named
 	// from the row. Order and presence lists keep their objects as written.
+	// 名称写成 {字段} 时，只匹配到一行也要代入该行的名称，否则会要求结论写出「{entityName}」这几个字。
 	allText := strings.ToLower(unitsText(units))
 	expanded := make([]located, 0, len(objects))
 	for _, l := range objects {
-		if l.err != nil || len(l.rows) < 2 || l.a.Kind != engine.StatementKind {
+		if l.err != nil || l.a.Kind != engine.StatementKind || len(l.rows) == 0 || len(l.rows) == 1 && !rowFieldPattern.MatchString(l.name) {
 			expanded = append(expanded, l)
 			continue
 		}
