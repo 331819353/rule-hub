@@ -372,3 +372,34 @@ func TestSignedArrow(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// TestStatementKeywordNamesOtherObject 关键词中含有其他规则的对象名时，不在该处切断句子；数值写错的仍退回，其他对象的句子也不借用。
+func TestStatementKeywordNamesOtherObject(t *testing.T) {
+	row := func(id, name, tb string) conclusionDatasetInput {
+		return conclusionDatasetInput{ID: id, Dataset: id, Name: id, Columns: []engine.Column{{Field: "entityName", Type: "string"}, {Field: "ylTb", Type: "decimal"}},
+			Rows: []body{{"entityName": name, "ylTb": json.Number(tb)}}}
+	}
+	inputs := map[string]conclusionDatasetInput{"all": row("all", "智家定制", "-0.03"), "home": row("home", "智家定制", "-0.09"), "margin": row("margin", "销售毛利率", "-0.02")}
+	value := func(ds, label string) engine.StatementValue {
+		return engine.StatementValue{DatasetID: ds, Label: label, Expr: "round({ylTb} * 100, 0)", Unit: "%", Signed: true}
+	}
+	cards := []logicCardRef{
+		{ID: "L1", Datasets: []string{"all", "home"}, StatementSource: "polish", Statements: []engine.StatementAssertion{{ID: "s1", Kind: engine.StatementKind, DatasetID: "all", Description: "总评",
+			Objects: []engine.StatementObject{{Name: "智家定制"}}, Keywords: []string{"收入", "其中国内"}, Values: []engine.StatementValue{value("", "全球"), value("home", "国内")}}}},
+		{ID: "L4", Datasets: []string{"margin"}, StatementSource: "polish", Statements: []engine.StatementAssertion{{ID: "s1", Kind: engine.StatementKind, DatasetID: "margin", Description: "毛利率",
+			Objects: []engine.StatementObject{{Name: "国内"}}, Keywords: []string{"毛利率"}}}},
+	}
+	for name, tc := range map[string]struct {
+		text     string
+		failures int
+	}{
+		"写法正确":    {"智家定制收入-3%，其中国内-9%", 0},
+		"国内数值写错":  {"智家定制收入-3%，其中国内-5%", 1},
+		"没有写其中国内": {"智家定制收入-3%；国内-9%", 1},
+	} {
+		_, failures, _ := checkConclusionStatements(cards, &statementScope{inputs: inputs}, &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "paragraphs", Items: []string{tc.text, "国内毛利率下降"}}}})
+		if len(failures) != tc.failures {
+			t.Errorf("%s: %+v", name, failures)
+		}
+	}
+}

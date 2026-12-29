@@ -924,6 +924,47 @@ func (n statementNames) segments(units []*statementUnit, key string) []statement
 	return out
 }
 
+// requiredSpans 在 segments 之外，补上不被自身关键词切断的片段。规则要求写「智家定制收入-3%，其中国内-9%」时，
+// 「国内」同时是其他规则的核对对象，按对象名切分会在「其中」之后断开，把写对的句子判为缺少国内与海外。
+// 因此落在关键词之内的其他对象名不作为边界。没有这种情形时不补，片段与原来相同。
+func (n statementNames) requiredSpans(units []*statementUnit, key string, keywords []string) []statementSegment {
+	var out []statementSegment
+	for _, u := range units {
+		inside := func(m statementMention) bool {
+			for _, k := range keywords {
+				word := []rune(strings.ToLower(strings.TrimSpace(k)))
+				for from := max(0, m.end-len(word)); len(word) > 0 && from <= m.start && from+len(word) <= len(u.lower); from++ {
+					if string(u.lower[from:from+len(word)]) == string(word) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		ms := n.mentions(u)
+		for i, m := range ms {
+			if m.key != key {
+				continue
+			}
+			end, crossed := len(u.text), false
+			for _, next := range ms[i+1:] {
+				if next.key == key {
+					continue
+				}
+				if !inside(next) {
+					end = next.start
+					break
+				}
+				crossed = true
+			}
+			if crossed {
+				out = append(out, statementSegment{unit: u, start: m.start, end: end})
+			}
+		}
+	}
+	return out
+}
+
 // sentenceBounded cuts each segment at the first sentence end (。！？!?)
 // after its object's last mention, so a following sentence that names no
 // object is not read as part of the object's statement.
@@ -1390,7 +1431,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			// 未达标门店集中在华东」).
 			res = checkAbsent(res, t, names.withLeadIns(names.sentenceBounded(names.segments(units, t.key), t.key)), required[t.key])
 		} else {
-			res = checkPresent(res, t, targets, sc, names.withLeadIns(names.segments(units, t.key)))
+			res = checkPresent(res, t, targets, sc, names.withLeadIns(append(names.segments(units, t.key), names.requiredSpans(units, t.key, t.a.Keywords)...)))
 		}
 		record(t.card, res)
 	}
