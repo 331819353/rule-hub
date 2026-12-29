@@ -319,3 +319,27 @@ func TestStatementNamesSingleRow(t *testing.T) {
 		}
 	}
 }
+
+// TestStatementAcceptsUnscaledRatio 核对式漏乘 100 时，按百分数正确书写的结论应通过，其他数值仍退回；已换算与本来就是百分数的照原值核对。
+func TestStatementAcceptsUnscaledRatio(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tb, expr, text string
+		failures       int
+	}{
+		"取整后正确":  {"-0.0544", "round(abs({ylTb}), 0)", "国内毛利率↓5%", 0},
+		"两位小数":   {"-0.0544", "abs({ylTb})", "国内毛利率↓5.44%", 0},
+		"数值错误":   {"-0.0544", "round(abs({ylTb}), 0)", "国内毛利率↓8%", 1},
+		"已乘 100": {"-0.0544", "round(abs({ylTb}) * 100, 0)", "国内毛利率↓5%", 0},
+		"已乘仍写错":  {"-0.0544", "round(abs({ylTb}) * 100, 0)", "国内毛利率↓0%", 1},
+		"本来是百分数": {"-5.44", "round(abs({ylTb}), 0)", "国内毛利率↓544%", 1},
+	} {
+		in := conclusionDatasetInput{ID: "d1", Dataset: "margin", Name: "毛利率", Columns: []engine.Column{{Field: "entityName", Type: "string"}, {Field: "ylTb", Type: "decimal"}},
+			Rows: []body{{"entityName": "国内", "ylTb": json.Number(tc.tb)}}}
+		cards := []logicCardRef{{ID: "L1", Datasets: []string{"d1"}, StatementSource: "polish", Statements: []engine.StatementAssertion{{ID: "s1", Kind: engine.StatementKind, DatasetID: "d1",
+			Description: "降幅", Objects: []engine.StatementObject{{Name: "国内"}}, Values: []engine.StatementValue{{Label: "降幅", Expr: tc.expr, Unit: "%"}}}}}}
+		_, failures, _ := checkConclusionStatements(cards, &statementScope{inputs: map[string]conclusionDatasetInput{"d1": in}}, &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "paragraphs", Items: []string{tc.text}}}})
+		if len(failures) != tc.failures || name == "数值错误" && !strings.Contains(fmt.Sprint(failures), "5.44%") {
+			t.Errorf("%s: %+v", name, failures)
+		}
+	}
+}

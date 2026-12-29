@@ -1491,6 +1491,8 @@ func checkPresent(res assertionResult, t *statementTarget, peers []*statementTar
 	type expected struct {
 		v     *big.Rat
 		value engine.StatementValue
+		// scaled 是漏乘 100 的比率按百分数计的数值，见 unscaledRatio；其他情形为 nil。
+		scaled *big.Rat
 	}
 	var values []expected
 	for _, v := range t.a.Values {
@@ -1529,7 +1531,7 @@ func checkPresent(res assertionResult, t *statementTarget, peers []*statementTar
 			res.Status, res.Detail = assertionUnchecked, "数值「"+orText(v.Label, v.Expr)+"」在对象行上为空"
 			return res
 		}
-		values = append(values, expected{r, v})
+		values = append(values, expected{r, v, sc.unscaledRatio(in, row, v)})
 	}
 	bestScore, bestDetail := -1, ""
 	for _, seg := range segs {
@@ -1550,12 +1552,15 @@ func checkPresent(res assertionResult, t *statementTarget, peers []*statementTar
 		for _, e := range values {
 			found, signOK, redOK := false, false, false
 			for _, n := range numbers {
-				if !statementNumberMatches(n, e.v, e.value.Unit) {
+				if !statementNumberMatches(n, e.v, e.value.Unit) && (e.scaled == nil || !statementNumberMatches(n, e.scaled, e.value.Unit)) {
 					continue
 				}
 				found = true
 				sign := numberSign(seg.unit.text, seg.start+n.start)
 				s := e.v.Sign()
+				if e.scaled != nil {
+					s = e.scaled.Sign()
+				}
 				ok := !e.value.Signed || s == 0 || sign == s
 				red := !e.value.Red || slices.Contains(seg.unit.red[seg.start+n.start:seg.start+n.end], true)
 				if ok && red {
@@ -1566,6 +1571,9 @@ func checkPresent(res assertionResult, t *statementTarget, peers []*statementTar
 			}
 			label := orText(e.value.Label, "数值")
 			want := formatExpected(e.v, e.value.Unit)
+			if e.scaled != nil && e.v.Sign() == 0 {
+				want = formatExpected(e.scaled, e.value.Unit)
+			}
 			switch {
 			case !found:
 				problems = append(problems, fmt.Sprintf("%s应为 %s，未找到", label, want))
@@ -1587,6 +1595,35 @@ func checkPresent(res assertionResult, t *statementTarget, peers []*statementTar
 	}
 	res.Status, res.Detail = assertionFailed, bestDetail
 	return res
+}
+
+var (
+	// outerRound 匹配整个算式外层的取整，取出其中未取整的部分。
+	outerRound = regexp.MustCompile(`^\s*round\((.*),\s*\d+\s*\)\s*$`)
+	// percentScaled 匹配已按百分数计算的写法。
+	percentScaled = regexp.MustCompile(`100|\bpct\(|\bgrowth\(`)
+)
+
+// unscaledRatio 处理单位为 % 而算式漏乘 100 的数值：源数据的 -0.0544 表示 -5.44%，核对式写成 round(abs({同比}), 0) 会得到 0，
+// 据此退回会迫使结论把正确的「5%」改成「0%」。返回乘 100 后的数值，供与原值一并核对；算式已换算，或取整前的绝对值不小于 1
+// （数据本身就以百分数存放）时返回 nil。
+func (sc *statementScope) unscaledRatio(in conclusionDatasetInput, row body, value engine.StatementValue) *big.Rat {
+	if value.Unit != "%" || percentScaled.MatchString(value.Expr) {
+		return nil
+	}
+	expr := value.Expr
+	if m := outerRound.FindStringSubmatch(expr); m != nil {
+		expr = m[1]
+	}
+	node, err := sc.compileExpr(in, expr)
+	if err != nil {
+		return nil
+	}
+	v, ok := node.eval(row)
+	if !ok || v.Sign() == 0 || new(big.Rat).Abs(v).Cmp(big.NewRat(1, 1)) >= 0 {
+		return nil
+	}
+	return new(big.Rat).Mul(v, big.NewRat(100, 1))
 }
 
 // checkAbsent fails when any segment of the object has any of the keywords.
