@@ -1,0 +1,120 @@
+package platform
+
+import (
+	"log/slog"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"rulehub/internal/design"
+)
+
+// 有些规则写明「未命中或取不到数据时零文字」。加工阶段把缺少数据的分支记为 unmet，撰写阶段原先一律要求在结论中说明缺口，
+// 结论因此多出规则禁止的文字。这里把两类缺口分开：规则要求静默的只在预览的设计中提示作者，不写进结论。
+
+// silentGapsNotice 告诉撰写者如何处理规则要求静默的缺口。
+const silentGapsNotice = "silentGaps 是现有数据无法判断、而规则要求未命中或取不到数据时零文字的内容：结论中一个字也不要写，也不要为它设「数据缺口」之类的板块。平台会在预览中另行提示作者。"
+
+// silentRule 匹配规则要求未命中时不输出任何文字的说法。
+var silentRule = regexp.MustCompile(`静默|零文字|(?:不|禁止|不得)(?:输出|出现|写)任何(?:文字|内容|文案|说明)|(?:不得|禁止|不要)(?:输出|出现|写)[^。；;\n]{0,80}(?:否定性|解释性)`)
+
+// gapPhrases 把缺口的原文摘录拆成可在规则中查找的短语。摘录常把几处原文用竖线连在一起。
+func gapPhrases(basis string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(basis, func(r rune) bool { return strings.ContainsRune("|｜\n。；;，,、：:「」『』“”\"{}", r) }) {
+		if key := designKey(part); utf8.RuneCountInString(key) >= 6 {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+var (
+	// gapNoteText 匹配交代为什么写不出内容的说法，例如「缺少成本字段，无法计算」。
+	gapNoteText = regexp.MustCompile(`缺少|暂缺|暂无|无法|未命中|没有命中|未提供|未出现|不涉及|没有[^，。；]{0,12}(?:数据|字段|对象)`)
+	// trailingNote 匹配句末括注，其中的编号不算数值，例如「（O4）」。
+	trailingNote = regexp.MustCompile(`\s*[（(][^（）()]*[)）]\s*$`)
+)
+
+// onlyGapNote 判断一句话是否只交代缺少内容的原因，没有给出任何数值。
+func onlyGapNote(sentence string) bool {
+	sentence = trailingNote.ReplaceAllString(sentence, "")
+	return !strings.ContainsAny(sentence, "0123456789") && gapNoteText.MatchString(sentence)
+}
+
+// gapNoteAsked 匹配作者在设计思路中要求注明缺少内容的说法，例如「缺少数据时标注暂缺」。
+var gapNoteAsked = regexp.MustCompile(`暂缺|暂无|(?:注明|说明|标注)[^。；;\n]{0,8}(?:缺|无数据|没有数据)`)
+
+// splitGaps 把设计中的缺口分为规则要求静默的与需要说明的。缺口的原文出现在要求静默的规则中即为静默。
+func (h *ruleConfigMCPHandler) splitGaps() (silent, open []design.Gap) {
+	if h.design == nil || len(h.design.Unmet) == 0 {
+		return nil, nil
+	}
+	// 作者要求在正文注明缺口时，一律照写。
+	noted := gapNoteAsked.MatchString(simplify(h.job.design))
+	var rules []string
+	for _, card := range h.chainCardRefs() {
+		if silentRule.MatchString(card.Card.Instruction) {
+			rules = append(rules, designKey(card.Card.Instruction))
+		}
+	}
+	for _, gap := range h.design.Unmet {
+		quiet := !noted && slices.ContainsFunc(gapPhrases(gap.Basis), func(phrase string) bool {
+			return slices.ContainsFunc(rules, func(rule string) bool { return strings.Contains(rule, phrase) })
+		})
+		if quiet {
+			silent = append(silent, gap)
+		} else {
+			open = append(open, gap)
+		}
+	}
+	return silent, open
+}
+
+// dropSilentGaps 从结论中删去为静默缺口写的说明。只删整条都在交代缺少数据、没有数值、且与该缺口有关的文字；
+// 删后没有内容的板块一并去掉。全部内容都是这类说明时保留原样，结论不能为空。
+func (h *ruleConfigMCPHandler) dropSilentGaps(report *topicConclusionReport) {
+	silent, _ := h.splitGaps()
+	if len(silent) == 0 {
+		return
+	}
+	excuse := func(item string) bool {
+		text := simplify(stripConclusionInlineHTML(item))
+		for _, sentence := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("。；;\n", r) }) {
+			if strings.TrimSpace(sentence) != "" && !onlyGapNote(sentence) {
+				return false
+			}
+		}
+		return text != "" && slices.ContainsFunc(silent, func(gap design.Gap) bool {
+			return sharesPhrase(designKey(text), designKey(gap.Basis+gap.Reason), 4)
+		})
+	}
+	removed := 0
+	var kept []topicConclusionBlock
+	for _, section := range report.Sections {
+		before := len(section.Items)
+		section.Items = slices.DeleteFunc(slices.Clone(section.Items), excuse)
+		removed += before - len(section.Items)
+		if before > 0 && len(section.Items) == 0 && len(section.Rows) == 0 {
+			continue
+		}
+		kept = append(kept, section)
+	}
+	if removed == 0 || len(kept) == 0 {
+		return
+	}
+	report.Sections = kept
+	slog.Info("silent gaps removed from conclusion", "title", h.job.title, "items", removed)
+}
+
+// sharesPhrase 判断两段文字是否有至少 n 个字的相同片段。
+func sharesPhrase(a, b string, n int) bool {
+	runes := []rune(a)
+	for i := 0; i+n <= len(runes); i++ {
+		if strings.Contains(b, string(runes[i:i+n])) {
+			return true
+		}
+	}
+	return false
+}

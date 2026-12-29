@@ -1805,6 +1805,8 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	if feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
+	// 规则要求零文字的内容不写缺口说明，见 silent_gaps.go。
+	h.dropSilentGaps(report)
 	// 设计思路给出固定骨架时，每一行都须写出或说明原因。
 	if feedback := h.checkSkeleton(report, extra.OmittedLines, final); feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})

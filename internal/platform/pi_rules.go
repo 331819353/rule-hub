@@ -640,7 +640,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v9", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v10", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 // optimizationRuleText 整理交给润色技能的草稿：只给规则标识、指令与适用数据集。
@@ -721,6 +721,9 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
+	// 上次预览已用实际数据证实失效的核对条件，不再作为基线沿用，并把实际取值告诉润色与复核。
+	disproved := s.disprovedChecks(rq, kind, scene, cfg.RuleOptimization, fields)
+	fields = disproved.annotate(fields)
 	input := body{
 		"drafts":        body{"logic": optimizationRuleText(sent.Logic), "style": optimizationRuleText(sent.Style)},
 		"datasets":      names,
@@ -733,7 +736,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	// 已有润色结果时重新润色：以已生成规则为基线，按修改建议增强；没有基线时修改建议无处落地，按原流程润色。
 	baseline := refresh && cfg.RuleOptimization != nil
 	if baseline {
-		input["previous"] = polishBaseline(*cfg.RuleOptimization)
+		input["previous"] = polishBaseline(disproved.strip(*cfg.RuleOptimization))
 		if suggestion != "" {
 			input["suggestion"] = suggestion
 		}
@@ -793,6 +796,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		if dropped := resolveParamRefs(&result, polishParameters(cfg, rq.tenant.ParameterAssets)); dropped > 0 {
 			slog.InfoContext(ctx, "rule polisher checks with unknown parameters dropped", "dropped", dropped)
 		}
+		result = disproved.strip(result)
 		if dropped := sanitizeRuleAssertions(&result, fields); dropped > 0 {
 			slog.InfoContext(ctx, "rule polisher assertions dropped", "dropped", dropped)
 		}
@@ -830,6 +834,8 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		}
 		qualifyPolishedRules(ctx, &result, fields, params, author, reader, activity)
 		arranged()
+		// 独立复核者也可能写出同样的失效条件。
+		result = disproved.strip(result)
 		// 独立复核可能持续较久。交付和写缓存前重新检查当前会话、对象和字段权限。
 		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 			return nil, 0, err
