@@ -185,6 +185,10 @@ func TestMCPExprArithmeticRoundingAndNulls(t *testing.T) {
 		{"is_null({甲} / {乙})", body{"a": "1", "b": "0"}, "1", false},
 		{"is_null({甲})", body{"a": "2"}, "0", false},
 		{"is_not_null({甲})", body{"a": nil}, "0", false},
+		// 文字字段有内容就不为空，空文本为空；与筛选条件的 is_null 一致。
+		{"is_not_null({甲})", body{"a": "收入-3%"}, "1", false},
+		{"is_null({甲}) == 0", body{"a": "收入-3%"}, "1", false},
+		{"is_null({甲})", body{"a": ""}, "1", false},
 		{"if(is_not_null({甲}), {甲}, 0)", body{"a": "5"}, "5", false},
 	}
 	for _, tc := range cases {

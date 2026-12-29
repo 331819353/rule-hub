@@ -188,7 +188,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 	for _, in := range inputs {
 		byID[in.ID] = in
 	}
-	active := slices.DeleteFunc(slices.Clone(processed), func(p *processedDataset) bool { return p.SupersededBy != "" })
+	active := withJoinSources(slices.DeleteFunc(slices.Clone(processed), func(p *processedDataset) bool { return p.SupersededBy != "" }))
 	known := map[string]logicCardRef{}
 	for _, c := range cards {
 		known[c.ID] = c

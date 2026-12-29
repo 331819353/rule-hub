@@ -1059,7 +1059,7 @@ func (h *processingPlanHandler) missing(plan []planStep, scratch *ruleConfigMCPH
 	cards := h.inner.chainCardRefs()
 	var active []*processedDataset
 	if scratch != nil {
-		active = slices.DeleteFunc(slices.Clone(scratch.processed), func(p *processedDataset) bool { return p.SupersededBy != "" })
+		active = withJoinSources(slices.DeleteFunc(slices.Clone(scratch.processed), func(p *processedDataset) bool { return p.SupersededBy != "" }))
 	}
 	var out []body
 	for _, ref := range cards {

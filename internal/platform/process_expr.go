@@ -724,6 +724,11 @@ func (c *processCompiler) compareNodes(n mcpExprCompare) (string, error) {
 func (c *processCompiler) call(n mcpExprCall) (out processValue, err error) {
 	switch n.name {
 	case "is_null", "is_not_null":
+		// 直接写字段时按筛选条件的含义判断，文字也算有值，与 mcpExprCall.eval 一致。
+		if f, ok := n.args[0].(mcpExprField); ok {
+			out.cond, err = c.condition(c.lookup(f.field), n.name, nil)
+			return out, err
+		}
 		v, err := c.expr(n.args[0])
 		if err != nil {
 			return out, err
