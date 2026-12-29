@@ -154,14 +154,16 @@ func (m *moneyFigures) is(v *big.Rat, decimals int) bool {
 	return m.yuan[decimals][key] && !m.other[decimals][key]
 }
 
-// apply 逐段整理结论中的金额。表格由表头说明单位，只统一小数；带有样式分段的文字不处理。
+// apply 逐段整理结论中的金额。表格由表头说明单位，只统一小数；整段只有一种语气样式的文字照常整理并同步样式分段，
+// 拆成多个样式分段的文字不处理。
 func (m *moneyFigures) apply(report *topicConclusionReport) {
 	if m == nil || report == nil {
 		return
 	}
 	edit := func(path string, text *string, header string, cell bool) {
-		if len(report.StyledText[path]) == 0 {
+		if report.wholeTone(path) {
 			*text = m.format(*text, header, cell)
+			report.retone(path)
 		}
 	}
 	edit("/title", &report.Title, "", false)

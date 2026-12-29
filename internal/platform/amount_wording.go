@@ -25,7 +25,7 @@ var (
 	// countedNoun 匹配「万台」「万人次」中的量词，此时不是金额。
 	countedNoun = regexp.MustCompile(`^\s*(?:台|人|件|个|单|套|户|家|次|吨|辆|条|笔|份|平|公|亩|只|张|页)`)
 	foldRule    = regexp.MustCompile(`折(?:算)?(?:成|为|合)?\s*亿`)
-	noCommas    = regexp.MustCompile(`(?:不要|不用|不使用|不加|不带|无需|取消|去掉)(?:使用|加|带)?\s*千分位`)
+	noCommas    = regexp.MustCompile(`(?:不要|不用|不使用|不加|不带|无需|取消|去掉|禁止|禁用|禁)(?:使用|加|带)?\s*千分位`)
 	growthWhole = regexp.MustCompile(`(?:增幅|降幅|同比|环比|增速|增长率|变动率)[^，。；;\n]{0,12}(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
 	ratioWhole  = regexp.MustCompile(`(?:百分比|百分数|比率)[^，。；;\n]{0,12}(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
 	notWhole    = regexp.MustCompile(`(?:不|勿|禁止|无需)(?:要|得|需)?取整`)
@@ -234,12 +234,28 @@ func (l *numberLedger) tidyHeaders(report *topicConclusionReport, style amountSt
 	}
 }
 
-// tidyAmounts 改正结论中可以唯一确定的单位、千分位、折亿、百分号与取整问题。带样式分段的文字不改，仍由核对退回。
+// wholeTone 判断一处文字能否由平台改写：没有样式，或整段只有一种语气样式（如整条标红的亏损提示）。
+// 一段文字拆成多个样式分段时，数字可能跨分段，改写后无法对回各分段，不改。
+func (report *topicConclusionReport) wholeTone(path string) bool {
+	parts := report.StyledText[path]
+	text := report.textAt(path)
+	return len(parts) == 0 || len(parts) == 1 && text != nil && parts[0].Text == *text
+}
+
+// retone 在平台改写一处文字后同步它的样式分段，否则页面按分段显示的仍是旧文字。只用于 wholeTone 成立的位置。
+func (report *topicConclusionReport) retone(path string) {
+	if parts := report.StyledText[path]; len(parts) == 1 {
+		parts[0].Text = *report.textAt(path)
+	}
+}
+
+// tidyAmounts 改正结论中可以唯一确定的单位、千分位、折亿、百分号与取整问题。整段只有一种语气样式的文字照常改正，
+// 并同步样式分段；拆成多个样式分段的文字不改，仍由核对退回。
 func tidyAmounts(report *topicConclusionReport, l *numberLedger, style amountStyle) {
 	l.tidyHeaders(report, style)
 	for _, pt := range conclusionTexts(report) {
 		path := pt[0]
-		if strings.Contains(path, "/columns/") || len(report.StyledText[path]) > 0 {
+		if strings.Contains(path, "/columns/") || !report.wholeTone(path) {
 			continue
 		}
 		header, cell := cellColumnHeader(report, path)
@@ -255,6 +271,7 @@ func tidyAmounts(report *topicConclusionReport, l *numberLedger, style amountSty
 			if rest := strings.ReplaceAll(*text, "【】", ""); strings.TrimSpace(rest) != "" {
 				*text = rest
 			}
+			report.retone(path)
 		}
 	}
 }

@@ -215,3 +215,38 @@ func TestPairedAmounts(t *testing.T) {
 		}
 	}
 }
+
+// TestTonedAmountsFold 整段带语气样式（如标红的亏损提示）的文字同样要折亿，样式分段与正文保持一致；
+// 否则同一份结论里没有样式的写「3.1亿」，带样式的仍是「31047万元」。
+func TestTonedAmountsFold(t *testing.T) {
+	in := conclusionDatasetInput{ID: "d1", Dataset: "x", Name: "利润", Columns: []engine.Column{
+		{Field: "区域", Label: "区域", Type: "string"}, {Field: "增量", Label: "增量", Type: "decimal", Unit: "万元"}},
+		Rows: []body{{"区域": "并购区", "增量": json.Number("31047")}, {"区域": "平台", "增量": json.Number("867.8")}}}
+	rule := "|X|≥10000万折亿保留1位小数，<10000万取整禁小数；单位随值带出。"
+	h := newRuleConfigMCPHandler(&unitAnalysisJob{inputs: []conclusionDatasetInput{in}, design: rule, ids: map[string]string{}})
+	for text, want := range map[string]string{
+		"并购区增量31047万元": "并购区增量3.1亿元",
+		"并购区增量31047万":  "并购区增量3.1亿",
+		"平台增量868万元":    "平台增量868万元",
+	} {
+		report := &topicConclusionReport{Title: "利润", Sections: []topicConclusionBlock{{Layout: "bullets", Items: []string{text}}}}
+		report.setStyledText("/sections/0/items/0", []conclusionPart{{Text: text, Tone: "critical"}})
+		check := h.checkNumbersAndOwners(report, numberCheckEnforce)
+		parts := report.StyledText["/sections/0/items/0"]
+		if got := report.Sections[0].Items[0]; got != want || len(parts) != 1 || parts[0].Text != want || parts[0].Tone != "critical" {
+			t.Errorf("%s：正文 %q，样式分段 %+v，应为 %q", text, got, parts, want)
+		}
+		if len(check.Unmatched) > 0 {
+			t.Errorf("%s 未通过核对：%+v", text, check.Unmatched)
+		}
+	}
+}
+
+// TestNoCommasWording 「禁千分位」与「不要千分位」同样表示金额不加千分位；没有写明时默认使用。
+func TestNoCommasWording(t *testing.T) {
+	for rule, want := range map[string]bool{"禁千分位、禁两位小数": false, "禁止使用千分位": false, "不要千分位": false, "金额使用千分位": true, "单位随值带出": true} {
+		if got := amountStyleOf([]string{rule}).commas; got != want {
+			t.Errorf("%s：千分位 %v，应为 %v", rule, got, want)
+		}
+	}
+}
