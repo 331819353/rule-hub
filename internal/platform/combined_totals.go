@@ -125,6 +125,52 @@ func mergedNotice(datasets []string) string {
 		"合并的步骤只把其中一个数据集写入适用范围：套用到每个数据集时，同名字段取的是同一份数据，相减恒为 0。", strings.Join(datasets, "、"))
 }
 
+// withJoinSources 为没有剩余行的结果补上它关联过的数据集。这项记录随各行保存，全部行被筛去或关联没有匹配时会丢失，
+// 核对时便误报「漏了合并」，把设计者引向重写关联，而真正的原因是规则没有命中，或关联键、筛选写错。
+// 返回新的列表，被补充的结果是副本，不改动加工结果本身。
+func withJoinSources(active []*processedDataset) []*processedDataset {
+	byID := map[string]*processedDataset{}
+	for _, p := range active {
+		byID[p.ID] = p
+	}
+	var collect func(p *processedDataset, into map[string]string, depth int)
+	collect = func(p *processedDataset, into map[string]string, depth int) {
+		if p == nil || depth > len(active) {
+			return
+		}
+		for id, name := range p.JoinedNames {
+			into[id] = name
+		}
+		collect(byID[p.Input], into, depth+1)
+		for _, step := range expandSteps(p.Steps) {
+			if step.Op != "join" {
+				continue
+			}
+			source, _ := step.Detail["source"].(string)
+			with, _ := step.Detail["with"].(string)
+			if source != "" {
+				into[source] = source
+			}
+			collect(byID[with], into, depth+1)
+		}
+	}
+	out := slices.Clone(active)
+	for i, p := range out {
+		if len(p.Rows) > 0 || len(p.JoinedNames) > 0 {
+			continue
+		}
+		names := map[string]string{}
+		collect(p, names, 0)
+		// 与自己关联不算并入其他数据集。
+		if delete(names, p.Source); len(names) > 0 {
+			filled := *p
+			filled.JoinedNames = names
+			out[i] = &filled
+		}
+	}
+	return out
+}
+
 // reaches 判断结果是否用到某个数据集：起始数据集，或经 join 并入的数据集。
 func (p *processedDataset) reaches(dataset string) bool {
 	_, joined := p.JoinedNames[dataset]

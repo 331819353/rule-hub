@@ -224,3 +224,41 @@ func TestSeveralMergesAreEnforced(t *testing.T) {
 		}
 	}
 }
+
+// TestMergedResultWithoutRows 已合并全部数据集、但因规则没有命中而没有剩余行的结果，不算漏了合并。
+func TestMergedResultWithoutRows(t *testing.T) {
+	processSocket(t)
+	job := combinedJob()
+	job.optimization.LogicCards = []engine.RuleCard{{Title: "渠道占比", Instruction: "各渠道金额占全部渠道的比重", Category: engine.CardCalculation,
+		RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"dealer", "online"}}}}
+	job.optimization.Flows = []engine.DatasetFlow{{Name: "渠道占比", Grain: "每行一个区域", Kind: engine.FlowSummary,
+		Datasets: []engine.FlowDataset{{DatasetID: "dealer", Role: "经销"}, {DatasetID: "online", Role: "电商"}},
+		Steps:    []engine.FlowStep{{Category: engine.FlowMerge, Text: "按区域合并", Rules: []string{"L1"}}}}}
+	recipe := func(last string) json.RawMessage {
+		return json.RawMessage(`{"recipes":[{"name":"金额","datasets":["d1","d2"],"steps":[{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"alias":"渠道金额","op":"sum","field":"金额"}]}]},
+			{"name":"占比","datasets":["d1"],"input":"金额","steps":[{"op":"join","ruleRef":"L1","with":"金额@d2","on":[{"left":"区域"}],"prefix":"d2_"},
+			{"op":"derive","ruleRef":"L1","field":"占比","expr":"{渠道金额} / ({渠道金额} + {d2_渠道金额}) * 100"},
+			{"op":"derive","ruleRef":"L1","field":"文案","cases":[{"when":[{"field":"占比","op":"gt","value":0}],"value":"占{round({占比}, 0)}%"}],"default":""},` + last + `]}],
+			"outputs":` + planOutputs("占比:区域,占比") + `}`)
+	}
+	for name, last := range map[string]string{
+		"没有命中": `{"op":"filter","ruleRef":"L1","conditions":[{"field":"占比","op":"gt","value":1000}]}`,
+		"文案有值": `{"op":"filter","ruleRef":"L1","conditions":[{"expr":"is_not_null({文案}) == 1"}]}`,
+	} {
+		h := newProcessingPlanHandler(newRuleConfigMCPHandler(job))
+		out := okBody(t, h.call(t.Context(), "run_processing_plan", recipe(last)))
+		raw, _ := json.Marshal(out)
+		if strings.Contains(string(raw), combinedTotalPartial) || strings.Contains(string(raw), combinedTotalMissing) {
+			t.Errorf("%s: %s", name, raw)
+		}
+		rows := 0
+		for _, p := range h.last.processed {
+			if recipeOf(p.Name) == "占比" {
+				rows = len(p.Rows)
+			}
+		}
+		if (rows > 0) != (name == "文案有值") {
+			t.Errorf("%s: %d rows", name, rows)
+		}
+	}
+}

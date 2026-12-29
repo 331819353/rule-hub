@@ -307,7 +307,11 @@ func (n mcpExprCall) eval(row body) (*big.Rat, bool) {
 		return n.args[i.Num().Int64()].eval(row)
 	case "is_null", "is_not_null":
 		// Emptiness test: 1 when the value is (not) empty, never itself empty.
+		// 直接写字段时与筛选条件的 is_null 含义相同，文字也算有值；只按数值判断会把「-3%」这类文案当成空，误删整行。
 		_, ok := n.args[0].eval(row)
+		if f, bare := n.args[0].(mcpExprField); bare {
+			ok = !matchMCPFilter(row[f.field], "is_null", nil)
+		}
 		if ok == (n.name == "is_not_null") {
 			return big.NewRat(1, 1), true
 		}
