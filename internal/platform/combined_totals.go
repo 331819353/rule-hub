@@ -20,6 +20,14 @@ var (
 	combineCue = regexp.MustCompile(`相加|加总|之和|合并(计算|求和|汇总)|合计(为|成|作为|后|除以|占)|[把将].*(合计|求和|汇总)`)
 	// separateCue 匹配各数据集分别计算的说法，这类规则仍逐个数据集核对。
 	separateCue = regexp.MustCompile(`分别|各自|逐个|逐一`)
+	// ownTotal 匹配写明结果名称的合计，例如「合计为退货总数」。同一分句出现两次时，是几个各自的合计，不是相加成一个。
+	ownTotal = regexp.MustCompile(`(?:合计|汇总|求和|加总|相加|累加)(?:为|成|作为|得到|得出|得)`)
+	// subtractBetween 匹配写在被减数与减数之间的说法，两侧的数据集不相加。
+	subtractBetween = regexp.MustCompile(`减去|减掉|扣除|扣减|剔除`)
+	// subtractEach 匹配几个合计彼此相减的说法，例如「合并后再相减」「两者之差」；「再与预算相减」不算。
+	subtractEach = regexp.MustCompile(`(?:^|再|然后|后|并|两者|二者|互相|彼此)相减|(?:两|二)者(?:之间)?的?(?:之差|差额|差值|差异)`)
+	// sentenceBreak 把规则文字分成整句，用来判断合计之后是否彼此相减。
+	sentenceBreak = regexp.MustCompile(`[。；;\n]`)
 	// combineBreak 把规则文字分成句。数据集之间用顿号并列，不在此处断开。
 	combineBreak = regexp.MustCompile(`[，,。；;\n]`)
 )
@@ -37,15 +45,39 @@ func combinedDatasets(card engine.RuleCard, datasets []string, names map[string]
 	if card.Category != "" && card.Category != engine.CardCalculation {
 		return nil
 	}
-	for _, clause := range combineBreak.Split(card.Instruction, -1) {
-		if !combineCue.MatchString(clause) || separateCue.MatchString(clause) {
+	for _, sentence := range sentenceBreak.Split(card.Instruction, -1) {
+		if subtractEach.MatchString(sentence) {
 			continue
 		}
-		if named := namedDatasets(clause, datasets, names); len(named) > 1 {
-			return named
+		for _, clause := range combineBreak.Split(sentence, -1) {
+			if separateCue.MatchString(clause) {
+				continue
+			}
+			for _, part := range totalParts(clause) {
+				if !combineCue.MatchString(part) {
+					continue
+				}
+				if named := namedDatasets(part, datasets, names); len(named) > 1 {
+					return named
+				}
+			}
 		}
 	}
 	return nil
+}
+
+// totalParts 把分句拆成各自成立的合计：相减的两侧分开看；写了几个各有名称的合计时，再按顿号逐个看。
+// 「把退货单的数量合计为退货总数、调拨单的数量合计为调拨总数」是两个合计，把两张单据相加会得到没有意义的数。
+func totalParts(clause string) []string {
+	var out []string
+	for _, side := range subtractBetween.Split(clause, -1) {
+		if len(ownTotal.FindAllString(side, 2)) > 1 {
+			out = append(out, strings.Split(side, "、")...)
+		} else {
+			out = append(out, side)
+		}
+	}
+	return out
 }
 
 // namedDatasets 按顺序列出文字中点名的数据集。先匹配较长的名称并抹去，避免「订单」误认「经销订单」。

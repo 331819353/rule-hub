@@ -1,7 +1,9 @@
 package platform
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"regexp"
 	"slices"
@@ -282,8 +284,143 @@ func cellText(v any) string {
 	return strings.TrimSpace(fmt.Sprint(v))
 }
 
-// checkHierarchy fails p when one of its rows was aggregated from a node and
-// one of that node's descendants. It reports whether it failed.
+// summedMetric 是一项汇总指标，以及判断某个源行是否真正计入它的函数。
+type summedMetric struct {
+	name   string
+	counts func(row int) bool
+}
+
+// summedMetrics 列出 p 的求和、平均与计数指标。规则常要求把上级与下级分成不同的项（「其中海外小V贡献、并购区贡献」），
+// 做法是先写「if(是并购区, 金额, 0)」再各自求和；一次汇总虽然读到了上级和下级，每一项却只计入其中一方，并不重复。
+// 因此按步骤在源行上重算被汇总的字段：求和时为 0 或为空、平均与计数时为空的行，不算计入。
+// 重算不了的（字段来自关联、窗口或上一份结果）视为计入，仍按原有方式提示，不放过真正的重复。
+func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetric {
+	rows := make([]body, len(src.Rows))
+	for i, r := range src.Rows {
+		rows[i] = maps.Clone(r)
+	}
+	known := map[string]bool{}
+	if p.Input == "" || p.Input == p.Source {
+		for _, c := range src.Columns {
+			known[c.Field] = true
+		}
+	}
+	var out []summedMetric
+	aggregated := false
+	for _, step := range expandSteps(p.Steps) {
+		switch step.Op {
+		case "derive":
+			field, _ := step.Detail["field"].(string)
+			known[field] = !aggregated && deriveOnRows(step, append(slices.Clone(src.Columns), p.Columns...), rows, known)
+		case "aggregate", "pivot":
+			metrics, _ := step.Detail["metrics"].([]body)
+			for _, m := range metrics {
+				op, _ := m["op"].(string)
+				if op != "sum" && op != "avg" && op != "count" {
+					continue
+				}
+				field, _ := m["field"].(string)
+				alias, _ := m["alias"].(string)
+				metric := summedMetric{name: alias, counts: func(int) bool { return true }}
+				if field != "" && known[field] && !aggregated {
+					// 后面的步骤可能改写同名字段，先记下此时的取值。
+					used := make([]bool, len(rows))
+					for i, row := range rows {
+						used[i] = !isMCPNull(row[field])
+						if v, ok := parseMCPRat(row[field]); op == "sum" && ok && v.Sign() == 0 {
+							used[i] = false
+						}
+					}
+					metric.counts = func(row int) bool { return used[row-1] }
+				}
+				out = append(out, metric)
+			}
+			// 汇总之后的字段不再与源行一一对应。
+			aggregated = true
+			clear(known)
+		case "filter", "sort", "select", "limit":
+		default:
+			// 关联与窗口带入的字段无法在源行上重算，同名时以它们为准。
+			for _, c := range p.Columns {
+				if !slices.ContainsFunc(src.Columns, func(s engine.Column) bool { return s.Field == c.Field }) && !derivedIn(p, c.Field) {
+					known[c.Field] = false
+				}
+			}
+		}
+	}
+	return out
+}
+
+// deriveOnRows 在源行上重算一个派生步骤并写回，返回是否能够重算。引用了未知字段、条件或取值无法判断时返回 false。
+func deriveOnRows(step processedStepLog, columns []engine.Column, rows []body, known map[string]bool) bool {
+	field, _ := step.Detail["field"].(string)
+	usable := func(node mcpExprNode) bool {
+		ok := node != nil
+		if ok {
+			walkExpr(node, func(n mcpExprNode) {
+				switch x := n.(type) {
+				case mcpExprField:
+					ok = ok && known[x.field]
+				case mcpExprTextCompare:
+					ok = ok && known[x.field]
+				}
+			})
+		}
+		return ok
+	}
+	if text, _ := step.Detail["expr"].(string); text != "" {
+		node := stepExpr(step, columns)
+		if !usable(node) {
+			return false
+		}
+		for _, row := range rows {
+			row[field] = nil
+			if v, ok := node.eval(row); ok && v.IsInt() {
+				row[field] = json.Number(v.Num().String())
+			} else if ok {
+				row[field] = v
+			}
+		}
+		return true
+	}
+	cases, _ := step.Detail["cases"].([]body)
+	// 取值引用其他字段的不重算；分类标记都是固定值。
+	fixed := func(v any) bool { return !strings.Contains(fmt.Sprint(v), "{") }
+	if len(cases) == 0 || !fixed(step.Detail["default"]) {
+		return false
+	}
+	var whens [][]compiledCondition
+	for _, c := range cases {
+		described, _ := c["when"].([]body)
+		// 说明中没有记录多个条件是全部满足还是任一满足，只处理单个条件。
+		if len(described) != 1 || !fixed(c["value"]) {
+			return false
+		}
+		var filter mcpDatasetFilter
+		filter.Field, _ = described[0]["field"].(string)
+		filter.Op, _ = described[0]["op"].(string)
+		filter.Expr, _ = described[0]["expr"].(string)
+		filter.Value = described[0]["value"]
+		conds, err := compileFilterConditions(columns, nil, []mcpDatasetFilter{filter})
+		if err != nil || conds[0].expr != nil && !usable(conds[0].expr) || conds[0].expr == nil && !known[conds[0].field] || conds[0].ref != "" && !known[conds[0].ref] {
+			return false
+		}
+		whens = append(whens, conds)
+	}
+	for _, row := range rows {
+		value := step.Detail["default"]
+		for i, conds := range whens {
+			if matchConditions(row, conds, false) {
+				value = cases[i]["value"]
+				break
+			}
+		}
+		row[field] = value
+	}
+	return true
+}
+
+// checkHierarchy 找出把上级与它的下级计入同一项指标的结果，返回是否发现。上级与下级分别计入不同指标的不算重复。
 func checkHierarchy(p *processedDataset, src conclusionDatasetInput, report *verificationReport) bool {
 	node, parent, ok := hierarchyColumns(src)
 	if !ok {
@@ -293,28 +430,30 @@ func checkHierarchy(p *processedDataset, src conclusionDatasetInput, report *ver
 	for _, r := range src.Rows {
 		parentOf[cellText(r[node])] = cellText(r[parent])
 	}
+	metrics := summedMetrics(p, src)
 	for i, lineage := range p.Lineage {
 		if len(lineage) < 2 {
 			continue
 		}
-		in := map[string]bool{}
-		for _, n := range lineage {
-			if n >= 1 && n <= len(src.Rows) {
-				in[cellText(src.Rows[n-1][node])] = true
+		for _, metric := range metrics {
+			var rows []int
+			in := map[string]bool{}
+			for _, n := range lineage {
+				if n >= 1 && n <= len(src.Rows) && metric.counts(n) {
+					rows = append(rows, n)
+					in[cellText(src.Rows[n-1][node])] = true
+				}
 			}
-		}
-		for _, n := range lineage {
-			if n < 1 || n > len(src.Rows) {
-				continue
-			}
-			child := cellText(src.Rows[n-1][node])
-			// Walk up the parents (bounded, in case the data has a cycle).
-			for up, steps := parentOf[child], 0; up != "" && steps < 64; up, steps = parentOf[up], steps+1 {
-				if in[up] {
-					report.fail(invariantHierarchy, firstRuleRef(p), p.ID, "", fmt.Sprintf(
-						"%s 第 %d 行把「%s」与它的下级「%s」一起汇总（%s 是 %s 的层级字段），同一笔数会被重复计数；请先筛选到同一层级（例如只保留目标层级的行，或只保留叶子节点）再汇总。",
-						p.ID, i+1, up, child, parent, node))
-					return true
+			for _, n := range rows {
+				child := cellText(src.Rows[n-1][node])
+				// 逐级向上查找，限制层数以防数据中有循环。
+				for up, steps := parentOf[child], 0; up != "" && steps < 64; up, steps = parentOf[up], steps+1 {
+					if in[up] {
+						report.fail(invariantHierarchy, firstRuleRef(p), p.ID, "", fmt.Sprintf(
+							"%s 第 %d 行的「%s」把「%s」与它的下级「%s」一起汇总（%s 是 %s 的层级字段），同一笔数会被重复计数；请先筛选到同一层级（例如只保留目标层级的行，或只保留叶子节点）再汇总，整体数值直接取上级行。",
+							p.ID, i+1, metric.name, up, child, parent, node))
+						return true
+					}
 				}
 			}
 		}
@@ -322,22 +461,27 @@ func checkHierarchy(p *processedDataset, src conclusionDatasetInput, report *ver
 	return false
 }
 
-// checkTotalRows fails p when one of its rows was aggregated from a summary
-// row (合计、小计…) together with other rows.
+// checkTotalRows 找出把汇总行（合计、小计等）与明细行计入同一项指标的结果；分别计入不同指标的不算重复。
 func checkTotalRows(p *processedDataset, src conclusionDatasetInput, report *verificationReport) {
+	metrics := summedMetrics(p, src)
 	for i, lineage := range p.Lineage {
-		if len(lineage) < 2 {
-			continue
-		}
-		for _, n := range lineage {
-			if n < 1 || n > len(src.Rows) {
+		for _, metric := range metrics {
+			var rows []int
+			for _, n := range lineage {
+				if n >= 1 && n <= len(src.Rows) && metric.counts(n) {
+					rows = append(rows, n)
+				}
+			}
+			if len(rows) < 2 {
 				continue
 			}
-			for _, c := range src.Columns {
-				if v := cellText(src.Rows[n-1][c.Field]); v != "" && totalRowPattern.MatchString(v) {
-					report.fail(invariantTotalRow, firstRuleRef(p), p.ID, "", fmt.Sprintf(
-						"%s 第 %d 行把汇总行「%s」（%s）与明细行一起汇总，会重复计数；请先排除合计/小计行，或直接取汇总行的数值。", p.ID, i+1, v, c.Field))
-					return
+			for _, n := range rows {
+				for _, c := range src.Columns {
+					if v := cellText(src.Rows[n-1][c.Field]); v != "" && totalRowPattern.MatchString(v) {
+						report.fail(invariantTotalRow, firstRuleRef(p), p.ID, "", fmt.Sprintf(
+							"%s 第 %d 行的「%s」把汇总行「%s」（%s）与明细行一起汇总，会重复计数；请先排除合计/小计行，或直接取汇总行的数值。", p.ID, i+1, metric.name, v, c.Field))
+						return
+					}
 				}
 			}
 		}

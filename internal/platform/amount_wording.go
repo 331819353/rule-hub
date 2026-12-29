@@ -244,7 +244,13 @@ func tidyAmounts(report *topicConclusionReport, l *numberLedger, style amountSty
 		}
 		header, cell := cellColumnHeader(report, path)
 		if text := report.textAt(path); text != nil {
-			*text = l.tidyText(*text, header, cell, style)
+			// 向下的箭头已表示减少，「↓-1.95%」改为「↓1.95%」；向上的箭头带负号时方向矛盾，无从判断，不改。
+			*text = arrowMinus.ReplaceAllStringFunc(l.tidyText(*text, header, cell, style), func(m string) string {
+				if !strings.HasPrefix(m, "↓") {
+					return m
+				}
+				return arrowMinus.ReplaceAllString(m, "$1$2$3")
+			})
 		}
 	}
 }

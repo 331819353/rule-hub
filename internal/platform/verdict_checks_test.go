@@ -343,3 +343,32 @@ func TestStatementAcceptsUnscaledRatio(t *testing.T) {
 		}
 	}
 }
+
+// TestSignedArrow 箭头后的数值须取绝对值：设计时指出，结论中仍出现的「↓-」由平台改正。
+func TestSignedArrow(t *testing.T) {
+	step := func(up, down string) processedStepLog {
+		return processedStepLog{Op: "derive", Detail: body{"field": "文案", "cases": []body{{"value": up}, {"value": down}}, "default": ""}}
+	}
+	derived := func(expr string) processedStepLog {
+		return processedStepLog{Op: "derive", Detail: body{"field": "同比", "expr": expr}}
+	}
+	for name, tc := range map[string]struct {
+		expr, up, down, shown, want string
+	}{
+		"两个方向用同一数值": {"round({ylTb} * 100, 2)", "毛利率↑{同比}%", "毛利率↓{同比}%", "毛利率↑3%", "同比"},
+		"已取绝对值":     {"abs(round({ylTb} * 100, 2))", "毛利率↑{同比}%", "毛利率↓{同比}%", "毛利率↓3%", ""},
+		"结果出现负号":    {"round({ylTb} * 100, 2)", "", "毛利率↓{同比}%", "毛利率↓-3%", "同比"},
+		"差额本来为正":    {"({ylTq} - {ylSj}) * 100", "", "毛利率↓{同比}%", "毛利率↓3%", ""},
+		"没有箭头":      {"round({ylTb} * 100, 2)", "", "利润同比{同比}%", "利润同比-3%", ""},
+	} {
+		p := &processedDataset{Steps: []processedStepLog{derived(tc.expr)}, Rows: []body{{"文案": tc.shown}}}
+		if got := signedArrow(step(tc.up, tc.down), p); got != tc.want {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	report := &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "paragraphs", Items: []string{"毛利率↓-1.95%，费用率↓<strong>-2%</strong>，利润同比-3%，收入↑-1%"}}}}
+	tidyAmounts(report, &numberLedger{}, amountStyle{})
+	if got := report.Sections[0].Items[0]; got != "毛利率↓1.95%，费用率↓<strong>2%</strong>，利润同比-3%，收入↑-1%" {
+		t.Fatal(got)
+	}
+}
