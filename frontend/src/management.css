@@ -401,8 +401,11 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
     border-radius: var(--radius-group);
     background: var(--surface);
   }
+  /* 全局的 td { height: 52px } 在表格布局中只是最小行高，单元格改为块级后却成了固定高度：
+     内容超过 52px 时溢出到下一格（操作按钮换行后被下方卡片盖住、字段标签互相重叠）。
+     卡片中的每个单元格因此一律按内容撑开，卡片高度随之增长。 */
   .management-list-table tbody tr > :is(th, td) {
-    min-inline-size: 0; max-inline-size: none; padding: 0; border: 0;
+    height: auto; min-inline-size: 0; max-inline-size: none; padding: 0; border: 0;
     white-space: normal; overflow-wrap: anywhere; text-align: start;
   }
   .management-list-table th[scope="row"], .management-list-table .row-actions,
@@ -418,8 +421,6 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
   }
   .management-list-table .field-legend { min-inline-size: 0; }
   .management-list-table .source-address code { max-width: none; }
-  /* 卡片中的长地址、状态和操作按钮均按内容撑开，避免继承表格单行高度。 */
-  .management-list-table.source-list-table tbody tr > td { height: auto; min-inline-size: 0; }
   .source-list-table .source-address { grid-column: 1 / -1; grid-row: 3; }
   .source-list-table .source-last-test { grid-column: 1 / -1; }
   .source-list-table .source-last-test > [aria-live] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -428,8 +429,9 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
     padding-block-start: var(--space-3);
     border-block-start: 1px solid var(--line);
   }
+  /* 操作按钮按等宽栏排列，放不下时换行。每栏至少 6.5rem，容得下「图标 + 四个字」的按钮而不溢出相邻按钮。 */
   .management-list-table .management-table-actions {
-    --control-height: var(--control-medium); display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 5rem), 1fr));
+    --control-height: var(--control-medium); display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.5rem), 1fr));
   }
   .management-list-table .row-actions > .button, .management-list-table .management-table-actions > .button {
     justify-self: stretch; --control-height: var(--control-medium);

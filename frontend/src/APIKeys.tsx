@@ -1,7 +1,7 @@
-import { Activity, AlarmClock, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plug, Plus, RefreshCw, RotateCcw } from 'lucide-react'
+import { Activity, AlarmClock, Ban, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plug, Plus, RefreshCw, RotateCcw } from 'lucide-react'
 import { useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, collect, formatTime, withBase, type Collection } from './api'
-import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
+import { ActionLabel, DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
 
 import { outputTypeNames } from './outputTypes'
 import { loadAllSubjects, splitSubject, subjectKinds, subjectName, subjectText, type Subject } from './subjects'
@@ -578,13 +578,16 @@ export function APIKeys({ csrf }: { csrf: string }) {
               </td>
               <td data-label="有效期" className="management-date">{key.revokedAt ? '已撤销' : '长期有效（账号密码换票）'}</td>
               <td data-label="状态"><Status status={key.revokedAt ? 'revoked' : 'active'} /></td>
+              {/* 可用凭据有五个操作。宽表格中除「调用记录」外只显示图标（悬停显示提示），
+                  否则操作列占去近半宽度，名称、账号等列被挤成竖排，末尾两个按钮还要横向滚动才看得到；
+                  窄屏卡片空间充足时由 ActionLabel 显示文字。 */}
               <td className="row-actions"><div className="actions management-table-actions">
                 <Button className="compact-button" aria-haspopup="dialog" onClick={() => openCallsDialog(key)}>调用记录</Button>
-                {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`${key.name} 的 MCP 接入`}
-                  onClick={() => { setMcpKey(key); mcpDialog.current?.showModal() }}><Plug size={16} aria-hidden="true" />MCP 接入</Button>}
-                {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`编辑 ${key.name}`}
-                  onClick={() => openEditDialog(key)}><Pencil size={16} aria-hidden="true" />编辑</Button>}
-                {!key.revokedAt && <ConfirmAction compact title="重置换票密码"
+                {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`${key.name} 的 MCP 接入`} tooltip="MCP 接入"
+                  onClick={() => { setMcpKey(key); mcpDialog.current?.showModal() }}><Plug size={16} aria-hidden="true" /><ActionLabel>MCP 接入</ActionLabel></Button>}
+                {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`编辑 ${key.name}`} tooltip="编辑"
+                  onClick={() => openEditDialog(key)}><Pencil size={16} aria-hidden="true" /><ActionLabel>编辑</ActionLabel></Button>}
+                {!key.revokedAt && <ConfirmAction compact tooltip="重置密码" title="重置换票密码"
                   description={`重置「${key.name}」的换票密码后，旧密码和此前已换取的所有访问票据都将立即失效。`}
                   confirmLabel="确认重置" pendingLabel="正在重置…" action={async () => {
                     const rotated = await admin<{ keyId: string; username: string; password: string; tokenEndpoint?: string }>(
@@ -600,14 +603,14 @@ export function APIKeys({ csrf }: { csrf: string }) {
                     setCopiedField('')
                     setCopyError(undefined)
                     result.reload()
-                  }}><RotateCcw size={16} aria-hidden="true" />重置密码</ConfirmAction>}
-                {!key.revokedAt && <ConfirmAction compact danger title="撤销 API Key"
+                  }}><RotateCcw size={16} aria-hidden="true" /><ActionLabel>重置密码</ActionLabel></ConfirmAction>}
+                {!key.revokedAt && <ConfirmAction compact danger tooltip="撤销" title="撤销 API Key"
                   description={`撤销「${key.name}」后，该换票账号及此前已换取的所有访问票据将立即失效。`}
                   confirmLabel="确认撤销" pendingLabel="正在撤销…" action={async () => {
                     await admin('/api-keys/' + encodeURIComponent(key.keyId), { method: 'DELETE', csrf })
                     if (issued?.keyId === key.keyId) setIssued(undefined)
                     result.reload()
-                  }}>撤销</ConfirmAction>}
+                  }}><Ban size={16} aria-hidden="true" /><ActionLabel>撤销</ActionLabel></ConfirmAction>}
               </div></td>
             </tr>
           })}</tbody>
