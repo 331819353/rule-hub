@@ -250,6 +250,25 @@ select:not([multiple], [size]) {
   pointer-events: none;
 }
 .select-control:has(> select:open)::after { rotate: 180deg; }
+/* 可输入搜索的下拉框：沿用下拉箭头与弹层样式，长列表在面板内滚动。 */
+.search-select > input { width: 100%; padding-inline-end: calc(var(--control-padding) + 28px); text-overflow: ellipsis; }
+.search-select:has(> input[aria-expanded="true"])::after { rotate: 180deg; }
+.search-select-panel {
+  position: absolute; z-index: 7; inset: calc(100% + var(--space-1)) 0 auto;
+  max-block-size: min(22rem, 50dvh); overflow: auto; overscroll-behavior: contain; padding: var(--space-1);
+  border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); box-shadow: var(--shadow-lg);
+  font-weight: var(--weight-normal);
+}
+.search-select-panel [role="option"] {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+  min-block-size: var(--control-small); padding: 6px var(--control-padding); border-radius: var(--radius-icon); cursor: pointer;
+}
+.search-select-panel [role="option"] > span { min-width: 0; overflow-wrap: anywhere; }
+.search-select-panel [role="option"] > span > small { display: block; }
+.search-select-panel [role="option"] > small { flex: none; }
+.search-select-panel [role="option"][aria-selected="true"] { background: var(--accent-soft); color: var(--accent-ink); }
+.search-select-panel [role="option"][data-active] { background: var(--surface-pressed); }
+.search-select-panel > p { margin: 0; padding: var(--space-3); color: var(--muted); }
 .fields { display: grid; align-content: start; gap: var(--gap); min-width: 0; }
 .field { display: grid; align-content: start; min-width: 0; gap: var(--field-gap); font-weight: var(--weight-label); }
 .field small { color: var(--muted); font-size: var(--font-small); font-weight: var(--weight-normal); overflow-wrap: anywhere; }

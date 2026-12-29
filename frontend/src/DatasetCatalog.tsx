@@ -2,6 +2,7 @@ import { ArrowRight, CheckCircle2, Database, CloudDownload, FilePenLine, GitFork
 import { useEffect, useState } from 'react'
 import { admin, byName, collect, ensureSourceDatasets, formatTime, getTables, isAPITable, listSourceDatasets, permitted, type Field, type QueryInputFormats, type Source, type SourceTable } from './api'
 import { Badge, Button, Card, ConfirmAction, ConfirmDialog, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextInput, useLoad } from './ui'
+import { SearchSelect } from './SearchSelect'
 import { inputFormatHint } from './FixedQueryInputs'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import type { CenterProps } from './Centers'
@@ -411,14 +412,20 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
           <ErrorNotice error={sources.error} retry={sources.reload}/>
           {!loading && !sources.error && !databases.length && <Guidance>还没有可用的数据库数据源。请先在「数据源」中添加 MySQL、Oracle 或 StarRocks 连接，接口数据源不支持编写 SQL。</Guidance>}
           {!loading && !!source && !!databases.length && !database && <Guidance tone="warning">当前数据源已停用、不是数据库，或不由你负责，不能编写 SQL。</Guidance>}
-        </> : filtered ? entries.some(e=>e.available) ? <Select label="上游数据集" value={parentId} onChange={e=>reset({parent:e.target.value})}>
-          <option value="">选择已有数据集与修订</option>{entries.filter(e=>e.available).map(({asset:a})=><option key={a.table.tableId} value={a.table.tableId}>{a.name} · {a.code} · v{a.revision}</option>)}</Select>
+        </> : filtered ? entries.some(e=>e.available) ? <SearchSelect label="上游数据集" placeholder="选择已有数据集与修订" searchHint="输入名称或编码搜索"
+          value={parentId} onChange={value=>reset({parent:value})}
+          // 同名的不同修订都可选，版本号放在名称中，选中收起后仍能分辨。
+          options={entries.filter(e=>e.available).map(({asset:a})=>({value:a.table.tableId,label:a.name+' · v'+a.revision,detail:a.code}))}/>
           : <Guidance>还没有可定制的数据集。请先选择「直取」，从数据源生成数据集。</Guidance> :
           <><div className="hub-line"><Select label="数据源" value={source} disabled={loading} onChange={e=>reset({source:e.target.value})}>
             <option value="">选择来源</option>{managed.map(s=><option key={s.sourceId} value={s.sourceId}>{s.name} · {s.connectorType}</option>)}
             {[...sharedNames].map(([key,name])=><option key={key} value={key}>{name} · 已授权</option>)}</Select>
-            <Select label="物理表、视图或接口" disabled={!source||loading||inventory.loading||!choices.length} value={picked || (current ? relation(current):'')} onChange={e=>reset({relation:e.target.value})}>
-              <option value="">选择来源对象</option>{choices.map(t=><option value={relation(t)} key={relation(t)}>{t.name || t.table} {t.tableId&&direct.has(t.tableId)?'· 已生成':t.tableId||loaded&&relation(loaded)===relation(t)?'':'· 待加载字段'}</option>)}</Select>
+            <SearchSelect label="物理表、视图或接口" placeholder="选择来源对象" searchHint="输入名称或表名搜索" disabled={!source||loading||inventory.loading||!choices.length}
+              value={picked || (current ? relation(current):'')} onChange={value=>reset({relation:value})}
+              options={choices.map(t=>({value:relation(t) || '',label:t.name || t.table || t.tableId || '',
+                // 名称取自数据库说明时，同时给出物理表名，便于核对和按表名搜索。
+                detail:!isAPITable(t)&&t.table ? [t.schema,t.table].filter(Boolean).join('.') : undefined,
+                note:t.tableId&&direct.has(t.tableId)?'已生成':t.tableId||loaded&&relation(loaded)===relation(t)?undefined:'待加载字段'}))}/>
             {/* 未登记的表必须先加载字段才能继续：用主按钮加图标突出，并在下方说明下一步。 */}
             {ownSource && target && !current?.tableId && <Button primary busy={busy} onClick={sync}><CloudDownload size={16} aria-hidden/>加载字段</Button>}
           </div>
