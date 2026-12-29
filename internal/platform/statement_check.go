@@ -1582,6 +1582,10 @@ func checkPresent(res assertionResult, t *statementTarget, peers []*statementTar
 		var problems []string
 		score := 0
 		for _, k := range t.a.Keywords {
+			// 早先整理的规则可能留有只剩空括号的关键词，不要求写出。
+			if k = engine.WithoutEmptyBrackets(k); k == "" {
+				continue
+			}
 			if strings.Contains(withLead, normalizedText(k)) {
 				score++
 			} else {

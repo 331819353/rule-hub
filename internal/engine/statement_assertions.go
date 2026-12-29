@@ -269,14 +269,23 @@ func MergeObjectStatements(in []StatementAssertion) []StatementAssertion {
 	return out
 }
 
-// withoutNames removes object names from s and trims what is left.
+// emptyBrackets 匹配内容为空的成对括号。
+var emptyBrackets = regexp.MustCompile(`【\s*】|\[\s*\]|「\s*」|『\s*』|《\s*》|（\s*）|\(\s*\)`)
+
+// WithoutEmptyBrackets 去掉文字中内容为空的括号。
+func WithoutEmptyBrackets(s string) string {
+	return strings.TrimSpace(emptyBrackets.ReplaceAllString(s, ""))
+}
+
+// withoutNames 去掉文字中的对象名并整理首尾符号。「【国内】」去掉名称后剩下的空括号一并去掉，
+// 否则「【】」会成为必须写出的关键词，结论只好照写。
 func withoutNames(s string, names []string) string {
 	for _, n := range names {
 		if n = strings.TrimSpace(n); n != "" {
 			s = strings.ReplaceAll(s, n, "")
 		}
 	}
-	return strings.Trim(strings.TrimSpace(s), "：:、，,-—_ ")
+	return strings.Trim(WithoutEmptyBrackets(s), "：:、，,-—_ ")
 }
 
 // wordsWithoutNames removes object names from each word, dropping words that
