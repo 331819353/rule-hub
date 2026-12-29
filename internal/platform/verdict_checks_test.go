@@ -525,3 +525,97 @@ func TestRowsJoinedAfterSum(t *testing.T) {
 		}
 	}
 }
+
+// TestQuotedLists 被整体加上引号的数组照常读取，内容与直接写数组相同；不是有效数组的文字保持原样。
+func TestQuotedLists(t *testing.T) {
+	quoted := `{"recipes":"[{\"name\":\"甲\",\"steps\":\"[{\\\"op\\\":\\\"limit\\\",\\\"count\\\":10000000000000001}]\"}]","outputs":"不是数组"}`
+	var got struct {
+		Recipes []struct {
+			Name  string `json:"name"`
+			Steps []body `json:"steps"`
+		} `json:"recipes"`
+		Outputs string `json:"outputs"`
+	}
+	if err := decodeNumbers(unquoteLists([]byte(quoted), "recipes", "steps", "outputs"), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Recipes) != 1 || got.Recipes[0].Name != "甲" || fmt.Sprint(got.Recipes[0].Steps[0]["count"]) != "10000000000000001" || got.Outputs != "不是数组" {
+		t.Fatalf("%+v", got)
+	}
+	plain := []byte(`{"recipes":[{"name":"[1]"}]}`)
+	if string(unquoteLists(plain, "recipes")) != string(plain) {
+		t.Fatal("没有加引号的参数不应改动")
+	}
+}
+
+// TestGroupedHierarchy 上级与下级分在不同组、再转成不同列时没有相加；分在同一组时仍判为重复计数。
+func TestGroupedHierarchy(t *testing.T) {
+	processSocket(t)
+	src := conclusionDatasetInput{ID: "d1", Dataset: "d1", Name: "海外利润", Columns: []engine.Column{{Field: "编码", Type: "string"}, {Field: "上级编码", Label: "parentId", Type: "string"}, {Field: "增量", Type: "decimal"}},
+		Rows: []body{{"编码": "C01", "上级编码": nil, "增量": json.Number("11000")}, {"编码": "C0101", "上级编码": "C01", "增量": json.Number("2000")}, {"编码": "C0102", "上级编码": "C01", "增量": json.Number("2500")}}}
+	for root, want := range map[string]bool{"根行": false, "区域": true} {
+		steps := `{"op":"derive","field":"分组","cases":[{"when":[{"field":"编码","op":"eq","value":"C01"}],"value":"` + root + `"}],"default":"区域"},` +
+			`{"op":"aggregate","groupBy":["分组"],"metrics":[{"op":"sum","field":"增量","alias":"增量"}]},{"op":"derive","field":"键","expr":"1"},` +
+			`{"op":"pivot","groupBy":["键"],"field":"分组","metrics":[{"op":"sum","field":"增量"}]}`
+		got, err, _ := processOnce(t, processSocket(t), src, mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, steps)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found := checkHierarchy(got, src, &verificationReport{}); found != want {
+			t.Errorf("%s: %v", root, found)
+		}
+	}
+}
+
+// TestDeclaredCoverage 自己声明的全部纳入：辅助结果只提供名称时看最终结果；提供数值、最终结果没有取全、
+// 或断言来自规则整理时，仍按遗漏处理。
+func TestDeclaredCoverage(t *testing.T) {
+	src := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{{Field: "n", Type: "string"}}, Rows: []body{{"n": "a"}, {"n": "b"}, {"n": "c"}}}
+	helper := &processedDataset{ID: "p1", Input: "d1", Source: "d1", Role: roleIntermediate, Lineage: [][]int{{1, 2}}, InputSource: []int{1, 2, 3}, Rows: []body{{"名称": "甲", "合计": json.Number("5")}}}
+	final := func(used string, first ...processedStepLog) *processedDataset {
+		return &processedDataset{ID: "p2", Input: "d1", Source: "d1", Role: roleOutput, Steps: append(first, processedStepLog{Op: "aggregate", Detail: body{}},
+			processedStepLog{Op: "join", Detail: body{"with": "p1", "fields": map[string]string{"名称": "辅_名称", "合计": "辅_合计"}}},
+			processedStepLog{Op: "derive", Detail: body{"field": "文案", "expr": "{" + used + "}"}})}
+	}
+	partial := processedStepLog{Op: "filter", Detail: body{"match": "all", "conditions": []body{{"field": "n", "op": "ne", "value": "c"}}}}
+	covers := engine.RuleAssertion{ID: "x1", Kind: engine.AssertionCovers}
+	for name, tc := range map[string]struct {
+		source string
+		final  *processedDataset
+		want   bool
+	}{
+		"只取名称":    {"agent", final("辅_名称"), true},
+		"用到数值":    {"agent", final("辅_合计"), false},
+		"最终没有取全":  {"agent", final("辅_名称", partial), false},
+		"规则整理的断言": {"polish", final("辅_名称"), false},
+	} {
+		if got := declaredCoverage(logicCardRef{ID: "L1", AssertionSource: tc.source}, covers, src, helper, []*processedDataset{helper, tc.final}, nil); (got != "") != tc.want {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// TestMergedByMetric 收入与利润各自合并齐全时只提示；同一指标没有合并齐全仍是漏了合并。
+func TestMergedByMetric(t *testing.T) {
+	names := map[string]string{"d1": "全球收入", "d2": "全球收入-国内", "d3": "全球利润-全球", "d4": "全球利润-国内"}
+	group := []string{"d1", "d2", "d3", "d4"}
+	card := logicCardRef{ID: "L1", Datasets: group, Merge: [][]string{group}}
+	result := func(id, source, joined string) *processedDataset {
+		return &processedDataset{ID: id, Source: source, JoinedNames: map[string]string{joined: names[joined]}, Rows: []body{{"a": 1}}, Steps: []processedStepLog{{Op: "join", RuleRef: "L1", Detail: body{"with": joined}}}}
+	}
+	income, profit, crossed := result("p1", "d1", "d2"), result("p2", "d3", "d4"), result("p3", "d1", "d4")
+	for name, tc := range map[string]struct {
+		active []*processedDataset
+		failed bool
+	}{
+		"各指标分别齐全": {[]*processedDataset{income, profit}, false},
+		"只有收入":    {[]*processedDataset{income}, true},
+		"跨指标各取一半": {[]*processedDataset{income, crossed}, true},
+	} {
+		report := &verificationReport{}
+		checkMerged(card, tc.active, map[string]bool{}, names, report, &ruleVerification{Implementations: []string{"p1"}})
+		if (len(report.Failures) > 0) != tc.failed || !tc.failed && len(report.Warnings) == 0 {
+			t.Errorf("%s: %+v %+v", name, report.Failures, report.Warnings)
+		}
+	}
+}

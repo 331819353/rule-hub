@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -318,7 +320,8 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 						}
 					}
 					if a.Kind == engine.AssertionCovers && results[i].Status == assertionFailed {
-						if detail := splitCoverage(a, in, p, impls, processedByID, assertionScope(card.ID, p, scopes[ds])); detail != "" {
+						if detail := cmp.Or(splitCoverage(a, in, p, impls, processedByID, assertionScope(card.ID, p, scopes[ds])),
+							declaredCoverage(card, a, in, p, impls, assertionScope(card.ID, p, scopes[ds]))); detail != "" {
 							results[i].Status, results[i].Detail = assertionPassed, detail
 						}
 					}
@@ -544,6 +547,56 @@ func splitCoverage(a engine.RuleAssertion, src conclusionDatasetInput, p *proces
 		}
 	}
 	return ""
+}
+
+// declaredCoverage 核对编排者自己声明的「全部纳入」：说的是最终结果，不是每一份中间结果。只用来找出前两名名称的
+// 辅助结果本来就只读取部分行。最终结果只取用 p 的文字、且自己直接读取了全部应纳入的行时返回说明，否则返回空：
+// 用到 p 的数值时，p 漏行会使数值出错（如占比的分子），不能因分母取全而放过。
+// 规则整理时写定的断言仍逐份核对。
+func declaredCoverage(card logicCardRef, a engine.RuleAssertion, src conclusionDatasetInput, p *processedDataset, impls []*processedDataset,
+	scope func(row int) bool) string {
+	if card.AssertionSource != "agent" || p.Role != roleIntermediate {
+		return ""
+	}
+	for _, final := range impls {
+		if final.Role == roleIntermediate || !joinsTextOnly(final, p) {
+			continue
+		}
+		rows, ok := ownRows(final, src)
+		if !ok {
+			continue
+		}
+		whole := *p
+		whole.Lineage, whole.BeforeGroupFilter = [][]int{slices.Sorted(maps.Keys(rows))}, nil
+		if res := evaluateAssertionWithin(a, src, &whole, scope); res.Status == assertionPassed {
+			return fmt.Sprintf("最终结果 %s 已纳入，%s", final.ID, res.Detail)
+		}
+	}
+	return ""
+}
+
+// joinsTextOnly 判断 final 是否直接关联了 p，并且之后的步骤没有引用从 p 带入的任何数值。
+func joinsTextOnly(final, p *processedDataset) bool {
+	numbers, joined := map[string]bool{}, false
+	for _, step := range expandSteps(final.Steps) {
+		if with, _ := step.Detail["with"].(string); step.Op == "join" && with == p.ID {
+			joined = true
+			fields, _ := step.Detail["fields"].(map[string]string)
+			for from, to := range fields {
+				numbers[to] = slices.ContainsFunc(p.Rows, func(row body) bool { _, ok := parseMCPRat(row[from]); return ok })
+			}
+			continue
+		}
+		// 说明中按「{字段}」引用，或以字段名作为取值。
+		raw, _ := json.Marshal(step.Detail)
+		for field, number := range numbers {
+			name, _ := json.Marshal(field)
+			if number && step.Op != "select" && (bytes.Contains(raw, []byte("{"+field+"}")) || bytes.Contains(raw, name)) {
+				return false
+			}
+		}
+	}
+	return joined
 }
 
 // overlap 判断两组源行是否有共同的行。

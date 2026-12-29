@@ -445,6 +445,7 @@ func (h *processingPlanHandler) run(ctx context.Context, rawArgs json.RawMessage
 		Waivers []planWaiver    `json:"waivers"`
 		Context map[string]any  `json:"context"`
 	}
+	rawArgs = unquoteLists(rawArgs, "recipes", "steps", "outputs", "unmet", "waivers", "remove", "datasets")
 	if err := decodeNumbers(rawArgs, &args); err != nil {
 		return mcpToolError(body{"error": "参数格式不正确：recipes、steps 与 outputs 须直接写成 JSON 数组，不要整体加引号写成字符串。（" + err.Error() + "）"})
 	}

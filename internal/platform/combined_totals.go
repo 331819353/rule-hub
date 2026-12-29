@@ -248,9 +248,33 @@ func (h *ruleConfigMCPHandler) markMerged(refs []logicCardRef) {
 	}
 }
 
+// mergedByMetric 判断要求合并的数据集是否已按指标分别合并齐全：「全球收入」「全球收入-国内」「全球收入-海外」合成收入句，
+// 「全球利润-…」合成利润句，两种指标本来就不相加，不必放进同一份结果。每个指标须有至少两个数据集，并有一份结果纳入其全部；
+// 同一指标的数据集分散在几份结果中，仍是漏了合并。
+func mergedByMetric(card logicCardRef, active []*processedDataset, group []string, names map[string]string) bool {
+	metrics := map[string][]string{}
+	for _, id := range group {
+		metric := nameSeparators.Split(strings.TrimSpace(names[id]), 2)[0]
+		if metric == "" {
+			return false
+		}
+		metrics[metric] = append(metrics[metric], id)
+	}
+	if len(metrics) < 2 {
+		return false
+	}
+	for _, ids := range metrics {
+		if len(ids) < 2 || len(combinedResults(active, card, ids)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // checkMerged 核对整理的步骤要求合并的规则：至少一份结果纳入全部数据集，且没有只合并了一部分的输出。
 // 单个数据集的小计可以另外交付。数值仍由各数据集自己的断言核对。
-func checkMerged(card logicCardRef, active []*processedDataset, skip map[string]bool, report *verificationReport, rv *ruleVerification) {
+// names 是各数据集的名称，用来区分指标。
+func checkMerged(card logicCardRef, active []*processedDataset, skip map[string]bool, names map[string]string, report *verificationReport, rv *ruleVerification) {
 	// 关联清单不含结果自己的数据集，把自己重复并入要从关联步骤判断。
 	sources := map[string]string{}
 	for _, p := range active {
@@ -273,6 +297,10 @@ func checkMerged(card logicCardRef, active []*processedDataset, skip map[string]
 					with, _ := s.Detail["with"].(string)
 					return s.Op == "join" && (slices.Contains(group, with) || slices.Contains(group, sources[with]))
 				})
+			if joined && mergedByMetric(card, active, group, names) {
+				report.warn(combinedTotalPartial, card.ID, p.ID, "", fmt.Sprintf("规则 %s「%s」按指标分成几份结果，每份各自合并了该指标的全部数据集，没有放进同一份结果。请确认规则不需要在不同指标之间计算。", card.ID, card.Card.Title))
+				break
+			}
 			if joined {
 				lacks := slices.DeleteFunc(slices.Clone(group), p.reaches)
 				report.fail(combinedTotalPartial, card.ID, p.ID, "", fmt.Sprintf("%s 合并数据集计算规则 %s「%s」时漏了 %s，合计与占比都不正确。%s请删去这份结果或补齐。",
@@ -285,7 +313,7 @@ func checkMerged(card logicCardRef, active []*processedDataset, skip map[string]
 		return
 	}
 	for _, group := range card.Merge {
-		if len(combinedResults(active, card, group)) == 0 {
+		if len(combinedResults(active, card, group)) == 0 && !mergedByMetric(card, active, group, names) {
 			report.fail(combinedTotalMissing, card.ID, "", "", fmt.Sprintf("规则 %s「%s」没有纳入全部数据集的结果。%s", card.ID, card.Card.Title, mergedNotice(group)))
 		}
 	}
@@ -448,7 +476,11 @@ func checkCombined(card logicCardRef, byID map[string]conclusionDatasetInput, ac
 	}
 	skip := intermediateIDs(summaries)
 	if len(card.Combined) == 0 {
-		checkMerged(card, active, skip, report, rv)
+		names := make(map[string]string, len(byID))
+		for id, in := range byID {
+			names[id] = in.Name
+		}
+		checkMerged(card, active, skip, names, report, rv)
 		return
 	}
 	for _, p := range active {
