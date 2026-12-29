@@ -655,3 +655,55 @@ func TestUnlabeledItems(t *testing.T) {
 		}
 	}
 }
+
+// TestSeparatedParts 上级按 0 计入、只合计下级的写法不算重复计数，接在上一份逐行结果之后、分类字段没有保留到最后时同样适用；
+// 上级的金额真正计入时仍须指出。
+func TestSeparatedParts(t *testing.T) {
+	processSocket(t)
+	src := conclusionDatasetInput{ID: "d1", Dataset: "d1", Name: "海外利润", Columns: []engine.Column{{Field: "编码", Type: "string"}, {Field: "上级编码", Label: "parentId", Type: "string"}, {Field: "增量", Type: "decimal"}},
+		Rows: []body{{"编码": "C01", "上级编码": nil, "增量": json.Number("11000")}, {"编码": "C0101", "上级编码": "C01", "增量": json.Number("2000")}, {"编码": "C0102", "上级编码": "C01", "增量": json.Number("2500")}}}
+	group := `{"op":"derive","field":"分组","cases":[{"when":[{"field":"编码","op":"eq","value":"C01"}],"value":"整体"}],"default":"区域"},`
+	split := func(value string) string {
+		return group + `{"op":"derive","field":"区域增量","cases":[{"when":[{"field":"分组","op":"eq","value":"区域"}],"value":"{增量}"}],"default":"` + value + `"}`
+	}
+	both := group + `{"op":"derive","field":"区域增量","cases":[{"when":[{"field":"分组","op":"eq","value":"区域"},{"field":"增量","op":"gt","value":0}],"value":"{增量}"}],"default":"0"}`
+	sum := `{"op":"derive","field":"键","expr":"1"},{"op":"aggregate","groupBy":["键"],"metrics":[{"op":"sum","field":"区域增量","alias":"区域合计"}]}`
+	run := func(id string, in conclusionDatasetInput, steps string) *processedDataset {
+		out, err := executeMCPProcess(id, in, mcpProcessDatasetArgs{Dataset: in.ID, Name: id, Steps: parseSteps(t, steps)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		first, second string
+		want          bool
+	}{
+		"一次完成":        {split("0") + "," + sum, "", false},
+		"接在上一份之后":     {split("0"), sum, false},
+		"上一份只留下金额":    {split("0") + `,{"op":"select","fields":["区域增量"]}`, sum, false},
+		"上级也计入":       {split("{增量}") + "," + sum, "", true},
+		"接续时上级也计入":    {split("{增量}"), sum, true},
+		"多个条件无法判断时提示": {both + "," + sum, "", true},
+		"多个条件接续时取实际值": {both, sum, false},
+	} {
+		got := run("p1", src, tc.first)
+		first := got
+		if tc.second != "" {
+			got = run("p2", got.asInput(), tc.second)
+		}
+		if found := checkHierarchy(got, src, &verificationReport{}, first); found != tc.want {
+			t.Errorf("%s：%v，应为 %v", name, found, tc.want)
+		}
+	}
+	// 从编排入口执行时，核验同样取得上一份结果的数值。
+	for value, want := range map[string]bool{"0": false, "{增量}": true} {
+		h := newRuleConfigMCPHandler(&unitAnalysisJob{title: "单元", inputs: []conclusionDatasetInput{src}, ids: map[string]string{"d1": "d1"}})
+		process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Name: "拆分", Steps: processSteps(t, split(value))})
+		process(t, h, mcpProcessDatasetArgs{Dataset: "p1", Name: "合计", Steps: processSteps(t, sum)})
+		raw, _ := json.Marshal([]any{h.runVerification().Failures, h.immediateInvariants(h.processed[1])})
+		if strings.Contains(string(raw), invariantHierarchy) != want {
+			t.Errorf("默认值 %s：%s", value, raw)
+		}
+	}
+}

@@ -1034,7 +1034,10 @@ func (h *ruleConfigMCPHandler) immediateInvariants(p *processedDataset) body {
 		return nil
 	}
 	var report verificationReport
-	checkProcessingInvariants(p, src, &report)
+	h.mu.Lock()
+	upstream := slices.Clone(h.processed)
+	h.mu.Unlock()
+	checkProcessingInvariants(p, src, &report, upstream...)
 	report.Failures = append(report.Failures, h.pinnedIssues(p.ID)...)
 	if len(report.Failures) == 0 && len(report.Warnings) == 0 {
 		return nil

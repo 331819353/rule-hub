@@ -228,7 +228,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 		}
 		// Rule-independent invariants (processing_invariants.go).
 		if src, ok := byID[p.Source]; ok {
-			checkProcessingInvariants(p, src, &report)
+			checkProcessingInvariants(p, src, &report, processed...)
 		}
 		// Unified warnings: derived fields that came out mostly empty.
 		for _, step := range expandSteps(p.Steps) {
