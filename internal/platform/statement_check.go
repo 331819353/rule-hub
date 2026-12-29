@@ -1291,7 +1291,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			if k := (stKey{card.ID, a.ID}); seen[k] && !found[k] && !onlyRosterAbsent(card, a) {
 				res := base(card, a, "")
 				res.Status = assertionUnchecked
-				res.Detail = "定位条件在本期数据中没有找到任何对象（" + describeLocators(a) + "），可能是润色生成的定位条件与数据不符，请核对后重新润色规则"
+				res.Detail = locatorMissed + "（" + describeLocators(a) + "），可能是润色生成的定位条件与数据不符，请核对后重新润色规则"
 				record(card.ID, res)
 			}
 		}
@@ -1678,7 +1678,7 @@ func hasStatementField(in conclusionDatasetInput, field string) bool {
 // ruleWordingPattern matches rule-internal wording that a conclusion must
 // not contain: the rule's 「不输出…文案」 means writing nothing about the
 // object, not saying that nothing is output.
-var ruleWordingPattern = regexp.MustCompile(`(不|按[^，。；]{0,12})输出[^，。；]{0,8}文案|不(作|予)提示|不输出(本规则|相关|任何)?(内容|结论)`)
+var ruleWordingPattern = regexp.MustCompile(`(不|按[^，。；]{0,12})输出[^，。；]{0,8}(文案|提示)|不(作|予)提示|^无(需)?提示$|不输出(本规则|相关|任何)?(内容|结论)`)
 
 // checkRuleWording rejects conclusion sentences that repeat rule-internal
 // wording, one issue per sentence.
@@ -1724,6 +1724,9 @@ func (r *verificationReport) addStatementResults(results map[string][]assertionR
 		r.Status = verificationPassed
 	}
 }
+
+// locatorMissed 是表述断言的定位条件一个对象也没有找到时的说明，重新润色据此识别（见 polish_evidence.go）。
+const locatorMissed = "定位条件在本期数据中没有找到任何对象"
 
 // describeLocators summarises a statement's object conditions for feedback.
 func describeLocators(a engine.StatementAssertion) string {

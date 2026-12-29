@@ -505,6 +505,7 @@ func (h *processingPlanHandler) run(ctx context.Context, rawArgs json.RawMessage
 	if !h.independent {
 		outputs = append(h.outputProblems(scratch, plan, built), h.flowProblems(&report)...)
 	}
+	outputs = append(outputs, verdictProblems(scratch.processed, scratch.chainCardRefs(), h.inner.job.inputs)...)
 	issues := len(failures) + len(missing) + len(outputs)
 	h.passed = issues == 0
 	out := body{"status": "passed", "results": results, "recipes": h.summaries(scratch, plan, built)}
@@ -1371,9 +1372,14 @@ func (h *ruleConfigMCPHandler) writingContext(payload body) body {
 			}
 		}
 	}
-	if len(h.design.Unmet) > 0 {
-		payload["unmet"] = h.design.Unmet
+	silent, open := h.splitGaps()
+	if len(open) > 0 {
+		payload["unmet"] = open
 		payload["unmetNotice"] = "unmet 是设计思路要求、但现有数据无法得到的内容，结论中只需简短说明缺口，不要用其他数字代替。"
+	}
+	if len(silent) > 0 {
+		payload["silentGaps"] = silent
+		payload["silentGapsNotice"] = silentGapsNotice
 	}
 	payload = h.fitUnitContext(payload)
 

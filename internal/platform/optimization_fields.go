@@ -99,6 +99,8 @@ type optimizationDataset struct {
 	Fields      []optimizationField    `json:"fields,omitempty"`
 	APIInputs   []optimizationAPIInput `json:"apiInputs,omitempty"`
 	Unavailable string                 `json:"unavailable,omitempty"`
+	// DataNotes 是上次预览用实际数据证实的情况，例如某个条件一行也不符合、字段的实际取值，见 polish_evidence.go。
+	DataNotes []string `json:"dataNotes,omitempty"`
 }
 
 // optimizationDatasetFields builds the field dictionary of every dataset of the

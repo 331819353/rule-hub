@@ -1,0 +1,282 @@
+package platform
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"rulehub/internal/design"
+	"rulehub/internal/engine"
+)
+
+// TestVerdictProblems 判断门槛须用未取整的数值，文案中的百分数与规则要求的金额须带单位；正常写法不受影响。
+func TestVerdictProblems(t *testing.T) {
+	processSocket(t)
+	const (
+		silentRule = "剔除后同比四舍五入取整并保留正负号，小于 0 时输出文案，金额单位随值带出。"
+		plainRule  = "同比小于 0 时输出文案。"
+		roundFirst = "同比取整后再判断，小于 0 时输出文案。"
+	)
+	ratio := `{"op":"derive","field":"变动","expr":"({yl_sj} - {yl_tq}) / abs({yl_tq}) * 100","ruleRef":"L1"},{"op":"derive","field":"取整","expr":"round({变动}, 0)","ruleRef":"L1"}`
+	direct := `{"op":"derive","field":"取整","expr":"round(({yl_sj} - {yl_tq}) / abs({yl_tq}) * 100, 0)","ruleRef":"L1"}`
+	text := func(when, value string) string {
+		return `,{"op":"derive","field":"文案","ruleRef":"L1","cases":[{"when":[` + when + `],"value":"` + value + `"}],"default":""}`
+	}
+	for name, tc := range map[string]struct{ rule, steps, want string }{
+		"取整后判断":     {plainRule, direct + text(`{"field":"取整","op":"lt","value":0}`, "同比{取整}%"), "取整后的「取整」"},
+		"表达式中判断":    {plainRule, direct + text(`{"expr":"{tb} < 1 and {取整} < 0"}`, "同比{取整}%"), "取整后的「取整」"},
+		"条件里直接取整":   {plainRule, ratio + text(`{"expr":"round({变动}, 0) < 0"}`, "同比{取整}%"), "取整后的"},
+		"筛选用取整值":    {plainRule, direct + `,{"op":"filter","ruleRef":"L1","conditions":[{"field":"取整","op":"lt","value":0}]}`, "取整后的「取整」"},
+		"取整值取绝对值":   {plainRule, direct + `,{"op":"derive","field":"幅度","expr":"abs({取整})","ruleRef":"L1"}` + text(`{"field":"幅度","op":"gte","value":1}`, "同比{取整}%"), "取整后的「幅度」"},
+		"规则要求先取整":   {roundFirst, direct + text(`{"field":"取整","op":"lt","value":0}`, "同比{取整}%"), ""},
+		"未取整判断":     {plainRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "同比{取整}%"), ""},
+		"百分数缺单位":    {plainRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "利润同比{取整}"), "是百分数"},
+		"百分点":       {plainRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "下降{取整}个百分点"), ""},
+		"单位写在前面":    {plainRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "同比(%)：{取整}"), ""},
+		"规则不要单位":    {plainRule + "数值不带单位。", ratio + text(`{"field":"变动","op":"lt","value":0}`, "利润同比{取整}"), ""},
+		"金额缺单位":     {silentRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "负统筹{yl_tq}，同比{取整}%"), "要求带出单位"},
+		"金额算式缺单位":   {silentRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "负统筹{round(abs({yl_tq}), 0)}"), "要求带出单位"},
+		"金额有单位":     {silentRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "负统筹{yl_tq}万元，同比{取整}%"), ""},
+		"规则未要求金额单位": {plainRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "得分{yl_tq}，同比{取整}%"), ""},
+		"文字字段":      {silentRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "对象{entity_name}，同比{取整}%"), ""},
+		"元换算为分":     {plainRule, `{"op":"derive","field":"分","expr":"{yl_sj} * 100","ruleRef":"L1"}` + text(`{"field":"分","op":"lt","value":0}`, "合计{分}"), ""},
+		"比率之差":      {plainRule + "降幅按百分点计。", `{"op":"derive","field":"降幅","expr":"({yl_tq} - {yl_sj}) * 100","ruleRef":"L1"}` + text(`{"field":"降幅","op":"gt","value":0}`, "毛利率↓{降幅}"), "是百分数"},
+		"整段引用":      {plainRule, ratio + text(`{"field":"变动","op":"lt","value":0}`, "{取整}"), ""},
+	} {
+		p, err := executeMCPProcess("p1", profitInput(), mcpProcessDatasetArgs{Dataset: "d1", Name: "判定", Steps: parseSteps(t, tc.steps)})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		got := strings.Join(verdictProblems([]*processedDataset{p}, []logicCardRef{{ID: "L1", Card: engine.RuleCard{Instruction: tc.rule}}}, nil), "\n")
+		if tc.want == "" && got != "" || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// TestVerdictProblemsFollowJoins 取整与百分数的性质随汇总、关联带到后面的结果。
+func TestVerdictProblemsFollowJoins(t *testing.T) {
+	processSocket(t)
+	cards := []logicCardRef{{ID: "L1", Card: engine.RuleCard{Instruction: "同比小于 0 时输出文案。"}}}
+	first, err := executeMCPProcess("p1", profitInput(), mcpProcessDatasetArgs{Dataset: "d1", Name: "基础", Steps: parseSteps(t,
+		`{"op":"derive","field":"取整","expr":"round(growth({yl_sj}, {yl_tq}), 0)"},{"op":"aggregate","groupBy":["entity"],"metrics":[{"op":"max","field":"取整","alias":"同比"}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(string) (conclusionDatasetInput, bool) { return first.asInput(), true }
+	second, err := executeProcessPlan("p2", profitInput(), mcpProcessDatasetArgs{Dataset: "d1", Name: "判定", Steps: parseSteps(t,
+		`{"op":"join","with":"p1","prefix":"基_","on":[{"left":"entity","right":"entity"}]},{"op":"derive","field":"文案","ruleRef":"L1","cases":[{"when":[{"field":"基_同比","op":"lt","value":0}],"value":"同比{基_同比}"}]}`)}, resolve, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(verdictProblems([]*processedDataset{first, second}, cards, nil), "\n")
+	if !strings.Contains(got, "取整后的「基_同比」") || !strings.Contains(got, "是百分数") {
+		t.Fatalf("%q", got)
+	}
+}
+
+// TestVerdictProblemsReportAll 一句文案中的多处问题一次报齐，互斥分支的重复问题只报一次。
+func TestVerdictProblemsReportAll(t *testing.T) {
+	processSocket(t)
+	p, err := executeMCPProcess("p1", profitInput(), mcpProcessDatasetArgs{Dataset: "d1", Name: "判定", Steps: parseSteps(t,
+		`{"op":"derive","field":"变动","expr":"round(growth({yl_sj}, {yl_tq}), 0)"},{"op":"derive","field":"文案","ruleRef":"L1","cases":[{"when":[{"field":"变动","op":"lt","value":0}],"value":"同比{变动}"},{"when":[{"field":"变动","op":"gt","value":0}],"value":"负统筹{yl_tq}，同比{变动}"}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := verdictProblems([]*processedDataset{p}, []logicCardRef{{ID: "L1", Card: engine.RuleCard{Instruction: "同比小于 0 时输出，金额单位随值带出。"}}}, nil); len(got) != 3 {
+		t.Fatalf("%q", got)
+	}
+}
+
+// TestVerdictProblemsFindDeadJoins 关联一行也不匹配时要求改键，对方本来没有数据或有匹配时不报告；文字 null 同样指出。
+func TestVerdictProblemsFindDeadJoins(t *testing.T) {
+	processSocket(t)
+	other := profitInput()
+	other.ID, other.Name = "d2", "费用"
+	for i := range other.Rows {
+		other.Rows[i]["entity_name"] = fmt.Sprint("费用", i)
+	}
+	run := func(keys string, right conclusionDatasetInput) string {
+		p, err := executeProcessPlan("p1", profitInput(), mcpProcessDatasetArgs{Dataset: "d1", Name: "合并", Steps: parseSteps(t,
+			`{"op":"join","with":"d2","prefix":"费用_","on":[`+keys+`]},{"op":"derive","field":"文案","cases":[{"when":[{"field":"费用_yl_sj","op":"lt","value":0}],"value":"亏损"}],"default":"null"}`)},
+			func(string) (conclusionDatasetInput, bool) { return right, true }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(verdictProblems([]*processedDataset{p}, nil, []conclusionDatasetInput{right}), "\n")
+	}
+	const code, name = `{"left":"entity"}`, `{"left":"entity_name"}`
+	if got := run(code+","+name, other); !strings.Contains(got, "「entity、entity_name」关联，3 行没有一行匹配") || !strings.Contains(got, "文字 null") {
+		t.Errorf("%q", got)
+	}
+	if got := run(code, other); strings.Contains(got, "没有一行匹配") {
+		t.Errorf("%q", got)
+	}
+	other.Rows = nil
+	if got := run(code, other); strings.Contains(got, "没有一行匹配") {
+		t.Errorf("%q", got)
+	}
+}
+
+// TestVerdictProblemsFindMisappliedMetric 甲指标的计算套用到乙指标的数据集时退回；用对数据集、标签列与只差范围的数据集不受影响。
+func TestVerdictProblemsFindMisappliedMetric(t *testing.T) {
+	processSocket(t)
+	cost, material, abroad := profitInput(), profitInput(), profitInput()
+	cost.ID, cost.Name = "d1", "费用率-国内"
+	material.ID, material.Name = "d2", "材料毛利率-国内"
+	abroad.ID, abroad.Name = "d3", "费用率-海外"
+	inputs := []conclusionDatasetInput{cost, material, abroad}
+	cards := []logicCardRef{{ID: "L1", Datasets: []string{"d1", "d2", "d3"}, Card: engine.RuleCard{Instruction: "费用率降幅大于 2 且材料毛利率未改善时输出文案。"}}}
+	drop := `{"op":"derive","ruleRef":"L1","field":"费用率降幅","expr":"{yl_tq} - {yl_sj}"}`
+	for name, tc := range map[string]struct {
+		in    conclusionDatasetInput
+		steps string
+		want  string
+	}{
+		"套错指标":  {material, drop, "应取自「费用率-国内」"},
+		"条件套错":  {cost, `{"op":"derive","ruleRef":"L1","field":"材料毛利率未改善","cases":[{"when":[{"expr":"{yl_sj} <= {yl_tq}"}],"value":"是"}],"default":"否"}`, "应取自「材料毛利率-国内」"},
+		"用对国内":  {cost, drop, ""},
+		"用对海外":  {abroad, drop, ""},
+		"通用名称":  {material, `{"op":"derive","ruleRef":"L1","field":"降幅","expr":"{yl_tq} - {yl_sj}"}`, ""},
+		"占比同名":  {material, `{"op":"derive","ruleRef":"L1","field":"材料毛利率与费用率之差","expr":"{yl_tq} - {yl_sj}"}`, ""},
+		"常量标签":  {material, `{"op":"derive","ruleRef":"L1","field":"费用率键","expr":"1"}`, ""},
+		"未标注规则": {material, `{"op":"derive","field":"费用率降幅","expr":"{yl_tq} - {yl_sj}"}`, ""},
+	} {
+		p, err := executeMCPProcess("p1", tc.in, mcpProcessDatasetArgs{Dataset: tc.in.ID, Name: "判定", Steps: parseSteps(t, tc.steps)})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		got := strings.Join(verdictProblems([]*processedDataset{p}, cards, inputs), "\n")
+		if tc.want == "" && got != "" || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// TestRuleWordingInTables 表格中的「无提示」与「不输出…提示」同样是规则内部表述，业务描述不受影响。
+func TestRuleWordingInTables(t *testing.T) {
+	for text, want := range map[string]bool{"无提示": true, "未超过 2 个百分点，不输出持续性提示": true, "系统无提示音": false, "费用率上升 1.7 个百分点": false} {
+		if got := ruleWordingPattern.MatchString(text); got != want {
+			t.Errorf("%s: %v", text, got)
+		}
+	}
+}
+
+// TestPlanRejectsRoundedVerdict 编排提交含取整判断的步骤时不通过，改正后通过。
+func TestPlanRejectsRoundedVerdict(t *testing.T) {
+	processSocket(t)
+	step := func(field string) string {
+		return `{"name":"高额判定","input":"按月合计","datasets":["k1"],"steps":[{"op":"derive","ruleRef":"L2","field":"整数","expr":"round({合计}, 0)"},{"op":"derive","ruleRef":"L2","field":"等级","cases":[{"when":[{"field":"` + field + `","op":"gt","value":20}],"value":"高额"}],"default":"正常"}]}`
+	}
+	h := newProcessingPlanHandler(newRuleConfigMCPHandler(planJob(2)))
+	if out, _ := runPlan(h, planTotals, step("整数")); out["status"] != "failed" || len(out["outputIssues"].([]string)) != 1 {
+		t.Fatalf("%v", out)
+	}
+	if out, _ := runPlan(h, step("合计")); out["status"] != "passed" {
+		t.Fatalf("%v", out)
+	}
+}
+
+// disprovedCase 是断言把数据集范围写成名称列取值的润色结果，以及相应的核验提示。
+func disprovedCase() (engine.RuleOptimization, verificationReport, map[string]optimizationDataset) {
+	cond := func(v string) []engine.AssertionCondition {
+		return []engine.AssertionCondition{{Field: "entity_name", Op: "eq", Value: v}}
+	}
+	saved := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "毛利率", Instruction: "仅对国内判定",
+		Assertions: []engine.RuleAssertion{
+			{ID: "a1", Kind: engine.AssertionRowsMatch, DatasetID: "ds", Description: "只含国内", Conditions: cond("国内")},
+			{ID: "a2", Kind: engine.AssertionCovers, DatasetID: "ds", Description: "国内必须纳入", Conditions: cond("国内")},
+			{ID: "a3", Kind: engine.AssertionRowsMatch, DatasetID: "other", Description: "其他数据集", Conditions: cond("国内")}},
+		Statements: []engine.StatementAssertion{
+			{ID: "s1", Kind: engine.StatementKind, DatasetID: "ds", Description: "输出降幅", Objects: []engine.StatementObject{{Name: "国内", Conditions: cond("国内")}}},
+			{ID: "s2", Kind: engine.StatementKind, DatasetID: "ds", Description: "整份数据", Objects: []engine.StatementObject{{Name: "国内"}}}}}}}
+	report := verificationReport{Warnings: []verificationIssue{
+		{Code: "ASSERTION_UNSATISFIABLE", RuleRef: "L1", Assertion: "a1", Message: "规则 L1 断言 a1「只含国内」的条件一行都不满足：字段「entity_name」的实际取值是 销售毛利率。这多半是写错了"},
+		{Code: "STATEMENT_UNCHECKED", RuleRef: "L1", Assertion: "s1", Message: "规则 L1 表述断言 s1「输出降幅」无法检查：" + locatorMissed + "（entity_name eq 国内）"},
+	}}
+	return saved, report, map[string]optimizationDataset{"ds": {Name: "销售毛利率-国内", Fields: []optimizationField{{Field: "entity_name"}}}}
+}
+
+// TestDisprovedChecks 预览证实失效的条件从基线与新结果中去掉，实际取值写进数据集说明。
+func TestDisprovedChecks(t *testing.T) {
+	saved, report, fields := disprovedCase()
+	set := collectDisproved(saved, report, fields)
+	got := set.strip(saved)
+	card := got.LogicCards[0]
+	if len(card.Assertions) != 1 || card.Assertions[0].ID != "a3" || len(card.Statements) != 1 || card.Statements[0].ID != "s2" || card.Instruction != "仅对国内判定" {
+		t.Fatalf("%+v", card)
+	}
+	if len(saved.LogicCards[0].Assertions) != 3 || len(saved.LogicCards[0].Statements) != 2 {
+		t.Fatal("不能改动已保存的润色")
+	}
+	notes := strings.Join(set.annotate(fields)["ds"].DataNotes, "\n")
+	if !strings.Contains(notes, "实际取值是 销售毛利率") || !strings.Contains(notes, "没有找到任何对象") || fields["ds"].DataNotes != nil {
+		t.Fatalf("%q", notes)
+	}
+	raw, _ := json.Marshal(polishBaseline(got))
+	if strings.Contains(string(raw), "只含国内") {
+		t.Fatalf("%s", raw)
+	}
+}
+
+// TestDisprovedChecksKeepsSoundOnes 登记过的取值、引用入参的条件，以及已改写的断言都不受旧预览影响。
+func TestDisprovedChecksKeepsSoundOnes(t *testing.T) {
+	saved, report, fields := disprovedCase()
+	known := map[string]optimizationDataset{"ds": {Fields: []optimizationField{{Field: "entity_name", SampleValues: []string{"国内", "海外"}}}}}
+	if set := collectDisproved(saved, report, known); len(set.conditions) != 0 {
+		t.Errorf("登记过的取值只是本期没有数据：%v", set.conditions)
+	}
+	saved.LogicCards[0].Assertions[0].Conditions[0].Value = "{param:BU}"
+	if set := collectDisproved(saved, report, fields); len(set.conditions) != 0 {
+		t.Errorf("入参条件随请求变化：%v", set.conditions)
+	}
+	saved, _, _ = disprovedCase()
+	saved.LogicCards[0].Assertions[0].Description = "已改写"
+	if set := collectDisproved(saved, report, fields); len(set.conditions) != 0 {
+		t.Errorf("旧预览不适用于改写后的断言：%v", set.conditions)
+	}
+}
+
+// TestSilentGaps 规则要求零文字的缺口不写进结论，其余缺口照常说明。
+func TestSilentGaps(t *testing.T) {
+	gap := design.Gap{Basis: "费用率优化{X}%但需关注持续性｜利润增量主要来自市场费用降低，需关注其持续性", Reason: "没有市场费用金额字段，该分支不计算。"}
+	handler := func(rule, text string) *ruleConfigMCPHandler {
+		job := planJob(2)
+		job.design = text
+		job.optimization.LogicCards[0].Instruction = rule
+		h := newRuleConfigMCPHandler(job)
+		h.design = &design.Design{Unmet: []design.Gap{gap}}
+		return h
+	}
+	const wording = "市场费用降低时输出「利润增量主要来自市场费用降低，需关注其持续性」。"
+	sections := func() *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{
+			{Layout: "paragraphs", Items: []string{"【国内】销售毛利率↓5%", "国内市场费用下降，缺少明细但费用率为 26%"}},
+			{Heading: "数据缺口", Layout: "paragraphs", Items: []string{"归因分支需判断市场费用降低，现有数据不含市场费用金额，该分支无法核对。"}},
+		}}
+	}
+	h := handler(wording+"未命中时零文字。", "输出判定文案")
+	if silent, open := h.splitGaps(); len(silent) != 1 || len(open) != 0 {
+		t.Fatalf("%v %v", silent, open)
+	}
+	report := sections()
+	h.dropSilentGaps(report)
+	if len(report.Sections) != 1 || len(report.Sections[0].Items) != 2 {
+		t.Fatalf("%+v", report.Sections)
+	}
+	only := &topicConclusionReport{Sections: sections().Sections[1:]}
+	if h.dropSilentGaps(only); len(only.Sections) != 1 {
+		t.Fatal("结论不能为空")
+	}
+	for name, h := range map[string]*ruleConfigMCPHandler{
+		"规则没有要求静默": handler(wording, "输出判定文案"), "作者要求注明缺口": handler(wording+"未命中时零文字。", "缺少数据时注明暂缺"),
+	} {
+		report := sections()
+		if h.dropSilentGaps(report); len(report.Sections) != 2 {
+			t.Errorf("%s：缺口说明应保留", name)
+		}
+	}
+}

@@ -1797,6 +1797,8 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	if feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
+	// 规则要求零文字的内容不写缺口说明，见 silent_gaps.go。
+	h.dropSilentGaps(report)
 	// 加工已在设计阶段核验并采用，撰写会话不能改动它；这里只就结论表述退回，加工中没有通过的核对项随结论标明。
 	verification := h.runVerification()
 	results, stFailures, stWarnings := checkConclusionStatements(h.logicCardRefs(), h.statementScope(), report)
