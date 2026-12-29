@@ -39,6 +39,10 @@ const (
 	invariantLimitSort  = "LIMIT_WITHOUT_SORT"
 	invariantShareFull  = "SHARE_ALWAYS_FULL"
 	invariantGrowth     = "GROWTH_IMPLAUSIBLE"
+	invariantSelfDiff   = "SELF_DIFFERENCE"
+	invariantAllEqual   = "DIFFERENCE_ALL_ZERO"
+	invariantRoundZero  = "ROUNDED_TO_ZERO"
+	invariantWrongField = "FILTER_FIELD_MISMATCH"
 )
 
 // parentFieldPattern recognizes the parent column of a hierarchy table by its
@@ -81,8 +85,11 @@ func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, 
 		case "derive":
 			checkDeriveUnits(p, step, columns, report)
 			checkGrowthRange(p, step, report)
+			checkSelfDifference(p, step, columns, report)
+			checkRoundedToZero(p, step, report)
 		}
 	}
+	checkFilterFields(p, src, report)
 	checkConstantShares(p, report)
 	if aggregatesRows(p) {
 		if !checkHierarchy(p, src, report) {

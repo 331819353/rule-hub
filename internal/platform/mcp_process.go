@@ -631,8 +631,10 @@ type compiledCondition struct {
 	field string
 	op    string
 	value any
-	expr  mcpExprNode
-	text  string
+	// ref 是比较值引用的字段，非空时按行取该字段的值，不使用 value。
+	ref  string
+	expr mcpExprNode
+	text string
 }
 
 // compileConditions resolves conditions against a working dataset.
@@ -668,7 +670,11 @@ func compileFilterConditions(columns []engine.Column, sample []body, conditions 
 		if !ok {
 			return nil, fmt.Errorf("unsupported operator %q", c.Op)
 		}
-		out = append(out, compiledCondition{field: field, op: op, value: c.Value})
+		ref, err := conditionRef(op, c.Value, func(name string) (string, bool) { return resolveDatasetColumn(columns, sample, name) })
+		if err != nil {
+			return nil, fmt.Errorf("condition on %q: %w", c.Field, err)
+		}
+		out = append(out, compiledCondition{field: field, op: op, value: c.Value, ref: ref})
 	}
 	return out, nil
 }
@@ -683,7 +689,11 @@ func matchConditions(row body, conds []compiledCondition, anyMatch bool) bool {
 		if c.expr != nil {
 			hit = mcpExprHolds(c.expr.eval(row))
 		} else {
-			hit = matchMCPFilter(row[c.field], c.op, c.value)
+			target := c.value
+			if c.ref != "" {
+				target = row[c.ref]
+			}
+			hit = matchMCPFilter(row[c.field], c.op, target)
 		}
 		if anyMatch && hit {
 			return true
@@ -789,7 +799,6 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 			conds    []compiledCondition
 			anyMatch bool
 			value    any
-			ref      string
 		}
 		cases := make([]compiledCase, 0, len(step.Cases))
 		values := make([]any, 0, len(step.Cases)+1)
@@ -805,15 +814,13 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("case %d: %w", j+1, err)
 			}
-			ref, err := deriveValueRef(c.Value, resolve)
-			if err != nil {
+			if _, err := parseCaseValue(c.Value, resolve); err != nil {
 				return nil, nil, nil, fmt.Errorf("case %d: %w", j+1, err)
 			}
-			cases = append(cases, compiledCase{conds: conds, anyMatch: anyMatch, value: c.Value, ref: ref})
+			cases = append(cases, compiledCase{conds: conds, anyMatch: anyMatch, value: c.Value})
 			values = append(values, c.Value)
 		}
-		_, err := deriveValueRef(step.Default, resolve)
-		if err != nil {
+		if _, err := parseCaseValue(step.Default, resolve); err != nil {
 			return nil, nil, nil, fmt.Errorf("default: %w", err)
 		}
 		values = append(values, step.Default)
@@ -845,24 +852,6 @@ func roundedField(expr string) string {
 		return ""
 	}
 	return strings.TrimSpace(m[1] + m[2])
-}
-
-// deriveValueRef recognizes a "{字段}" case value and resolves it.
-func deriveValueRef(v any, resolve func(string) (string, bool)) (string, error) {
-	s, ok := v.(string)
-	if !ok {
-		return "", nil
-	}
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return "", nil
-	}
-	name := strings.TrimSpace(s[1 : len(s)-1])
-	field, ok := resolve(name)
-	if !ok {
-		return "", fmt.Errorf("unknown field %s", s)
-	}
-	return field, nil
 }
 
 func allNumeric(values []any) bool {

@@ -25,6 +25,8 @@ func (c *processCompiler) traits(cell *processCell) (out cellTraits, err error) 
 		return cellTraits{col.number, col.text, col.loop}, nil
 	case cellNumber, cellCount:
 		return cellTraits{number: true}, nil
+	case cellPhrase:
+		return cellTraits{text: true}, nil
 	}
 	for _, part := range cell.parts {
 		t, err := c.traits(part)
@@ -72,6 +74,8 @@ func (c *processCompiler) number(cell *processCell) (datafusion.Number, error) {
 		}
 		// 最值、错位与基期可能没有取到任何一行，此时 hit 为空，结果也须为空，不能落到默认分支。
 		return choose(list, func(i int) string { return cell.hit + " = " + strconv.Itoa(i) }, true)
+	case cellPhrase:
+		return noNumber(), nil
 	}
 	col, err := c.scanned(cell)
 	switch {
@@ -117,6 +121,26 @@ func (c *processCompiler) text(cell *processCell, kind byte) (string, error) {
 			out += " WHEN " + strconv.Itoa(i) + " THEN " + sql
 		}
 		return out + " END", nil
+	case cellPhrase:
+		// 拼接遇到空值时结果为空，与 value 的还原方式一致。
+		var list []string
+		for _, part := range cell.parts {
+			sql, err := c.text(part, codeWhole)
+			if err != nil {
+				return "", err
+			}
+			list = append(list, sql)
+		}
+		out := "(" + strings.Join(list, " || ") + ")"
+		switch kind {
+		case codeKey:
+			out = "('str:' || " + out + ")"
+		case codeLower:
+			out = "LOWER(" + out + ")"
+		case codeTrim:
+			out = "BTRIM(" + out + ", " + datafusion.Text(" \t\r\n") + ")"
+		}
+		return out, nil
 	}
 	col, err := c.scanned(cell)
 	if err != nil {
@@ -279,6 +303,8 @@ func (c *processCompiler) conditions(list []compiledCondition, any bool) (string
 			if v, err = c.expr(one.expr); err == nil {
 				parts[i] = v.holds()
 			}
+		} else if one.ref != "" {
+			parts[i], err = c.compareCells(c.lookup(one.field), one.op, c.lookup(one.ref))
 		} else {
 			parts[i], err = c.condition(c.lookup(one.field), one.op, one.value)
 		}
@@ -290,6 +316,60 @@ func (c *processCompiler) conditions(list []compiledCondition, any bool) (string
 		return "(" + strings.Join(parts, " OR ") + ")", nil
 	}
 	return "(" + strings.Join(parts, " AND ") + ")", nil
+}
+
+// compareCells 比较同一行的两个字段，规则与 matchMCPFilter 取另一字段的值作比较时相同：两侧都是数值按数值比较，
+// 否则按文字；eq、ne 把空值视为相同，比较大小时任一为空即不成立。
+func (c *processCompiler) compareCells(a *processCell, op string, b *processCell) (string, error) {
+	if op == "eq" || op == "ne" {
+		left, right, err := c.pairKeys(a, b)
+		if err != nil {
+			return "", err
+		}
+		for i := range left {
+			left[i] = "(" + left[i] + " IS NOT DISTINCT FROM " + right[i] + ")"
+		}
+		sql := "(" + strings.Join(left, " AND ") + ")"
+		if op == "ne" {
+			sql = "(NOT " + sql + ")"
+		}
+		return sql, nil
+	}
+	sign := map[string]string{"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[op]
+	if sign == "" {
+		return "", datafusion.No("条件 %s 不能引用字段", op)
+	}
+	x, err := c.number(a)
+	if err != nil {
+		return "", err
+	}
+	y, err := c.number(b)
+	if err != nil {
+		return "", err
+	}
+	l, r, err := datafusion.Align(x, y)
+	if err != nil {
+		return "", err
+	}
+	out := "(" + l + " " + sign + " " + r + ")"
+	s, err := c.traits(a)
+	if err != nil {
+		return "", err
+	}
+	t, err := c.traits(b)
+	if err != nil {
+		return "", err
+	}
+	if s.text || t.text {
+		if l, err = c.text(a, codeWhole); err != nil {
+			return "", err
+		}
+		if r, err = c.text(b, codeWhole); err != nil {
+			return "", err
+		}
+		out += ", (" + l + " " + sign + " " + r + ")"
+	}
+	return "COALESCE(" + out + ", FALSE)", nil
 }
 
 // condition 翻译一个字段条件，结果只有真与假。

@@ -86,17 +86,24 @@ func combinedNotice(datasets []string) string {
 		"合并的步骤只把其中一个数据集写入适用范围：套用到每个数据集时，会把自己重复相加并漏掉其他数据集。", strings.Join(datasets, "、"))
 }
 
+// mergedNotice 告诉设计者整理的步骤要求合并哪些数据集。合并后可能相加，也可能相减或相除，运算以规则原文为准。
+func mergedNotice(datasets []string) string {
+	return fmt.Sprintf("本规则须把 %s 合并到同一份结果再计算，运算（相加、相减或相除）以规则原文为准。先把各数据集整理到规则的粒度，再从其中一个数据集出发，用 join 的 with「步骤名称@d编号」和 prefix 并入其余数据集，"+
+		"用带前缀的字段计算。两边都只有一行而编码、名称不同时，各先用 derive 写一个相同的常量字段（如 expr 为 1）再按它关联。"+
+		"合并的步骤只把其中一个数据集写入适用范围：套用到每个数据集时，同名字段取的是同一份数据，相减恒为 0。", strings.Join(datasets, "、"))
+}
+
 // reaches 判断结果是否用到某个数据集：起始数据集，或经 join 并入的数据集。
 func (p *processedDataset) reaches(dataset string) bool {
 	_, joined := p.JoinedNames[dataset]
 	return joined || p.Source == dataset
 }
 
-// combinedResults 返回标注了规则、且纳入全部待合计数据集的结果。
-func combinedResults(active []*processedDataset, card logicCardRef) []*processedDataset {
+// combinedResults 返回标注了规则、且纳入 group 中全部数据集的结果。
+func combinedResults(active []*processedDataset, card logicCardRef, group []string) []*processedDataset {
 	return slices.DeleteFunc(slices.Clone(active), func(p *processedDataset) bool {
 		return !p.citesRule(card.ID) || !slices.Contains(card.Datasets, p.Source) ||
-			slices.ContainsFunc(card.together(), func(id string) bool { return !p.reaches(id) })
+			slices.ContainsFunc(group, func(id string) bool { return !p.reaches(id) })
 	})
 }
 
@@ -108,26 +115,29 @@ func coveredByCombined(active []*processedDataset, cards []logicCardRef, card lo
 			slices.ContainsFunc(card.Card.SourceRuleIDs, func(id string) bool { return slices.Contains(owner.Card.SourceRuleIDs, id) })) {
 			continue
 		}
-		if slices.ContainsFunc(combinedResults(active, owner), func(p *processedDataset) bool {
-			return p.citesRule(card.ID) && p.reaches(dataset)
-		}) {
-			return true
+		for _, group := range owner.together() {
+			if slices.ContainsFunc(combinedResults(active, owner, group), func(p *processedDataset) bool {
+				return p.citesRule(card.ID) && p.reaches(dataset)
+			}) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// together 返回必须出现在同一份结果中的数据集：规则文字要求先合计的，或整理的步骤要求合并的。
-func (c logicCardRef) together() []string {
+// together 返回须合并的各组数据集，每组必须出现在同一份结果中：规则文字要求先合计的，或整理的步骤要求合并的。
+func (c logicCardRef) together() [][]string {
 	if len(c.Combined) > 0 {
-		return c.Combined
+		return [][]string{c.Combined}
 	}
 	return c.Merge
 }
 
 // markMerged 按润色时整理的合并步骤补全规则须合并的数据集。指标与部分规则的文字没有逐一点名数据集，
 // 例如「各渠道销售金额占四渠道合计的比重」，只看文字会要求每个数据集各做一份，算出各自占自己 100% 的结果。
-// 同一规则在几种用途中合并的数据集不同时无法确定唯一要求，不补充。独立重算没有整理的步骤，不受影响。
+// 同一规则在几种用途中合并的数据集不同时（两个地区各自用一对数据集相减），每组都是一项要求，逐组核对。
+// 独立重算没有整理的步骤，不受影响。
 func (h *ruleConfigMCPHandler) markMerged(refs []logicCardRef) {
 	merges := map[string][][]string{}
 	for _, f := range h.ruleOptimization().Flows {
@@ -147,14 +157,16 @@ func (h *ruleConfigMCPHandler) markMerged(refs []logicCardRef) {
 	}
 	for i := range refs {
 		r := &refs[i]
-		sets := merges[r.ID]
-		if len(sets) == 0 || len(r.Combined) > 0 || r.Card.Category != "" && r.Card.Category != engine.CardCalculation ||
-			slices.ContainsFunc(sets, func(ids []string) bool {
-				return !slices.Equal(ids, sets[0]) || slices.ContainsFunc(ids, func(id string) bool { return !slices.Contains(r.Datasets, id) })
-			}) {
+		if len(r.Combined) > 0 || r.Card.Category != "" && r.Card.Category != engine.CardCalculation {
 			continue
 		}
-		r.Merge = sets[0]
+		for _, ids := range merges[r.ID] {
+			// 含有规则适用范围以外的数据集时，规则无法在合并结果上核对，不作要求。
+			outside := slices.ContainsFunc(ids, func(id string) bool { return !slices.Contains(r.Datasets, id) })
+			if !outside && !slices.ContainsFunc(r.Merge, func(g []string) bool { return slices.Equal(g, ids) }) {
+				r.Merge = append(r.Merge, ids)
+			}
+		}
 	}
 }
 
@@ -170,20 +182,34 @@ func checkMerged(card logicCardRef, active []*processedDataset, skip map[string]
 		if skip[p.ID] || !p.citesRule(card.ID) {
 			continue
 		}
-		lacks := slices.DeleteFunc(slices.Clone(card.Merge), p.reaches)
-		// 没有并入任何成员的是小计；并入了成员却不齐全，包括只并入自己，才是漏了合并。
-		joined := slices.ContainsFunc(card.Merge, func(id string) bool { _, ok := p.JoinedNames[id]; return ok }) ||
-			slices.ContainsFunc(p.Steps, func(s processedStepLog) bool {
-				with, _ := s.Detail["with"].(string)
-				return s.Op == "join" && (slices.Contains(card.Merge, with) || slices.Contains(card.Merge, sources[with]))
-			})
-		if len(lacks) > 0 && joined {
-			report.fail(combinedTotalPartial, card.ID, p.ID, "", fmt.Sprintf("%s 合并数据集计算规则 %s「%s」时漏了 %s，合计与占比都不正确。%s请删去这份结果或补齐。",
-				p.ID, card.ID, card.Card.Title, strings.Join(lacks, "、"), combinedNotice(card.Merge)))
+		// 已完整合并其中一组的结果，不因与另一组有相同的数据集而判为漏合并。
+		if slices.ContainsFunc(card.Merge, func(group []string) bool {
+			return !slices.ContainsFunc(group, func(id string) bool { return !p.reaches(id) })
+		}) {
+			continue
+		}
+		for _, group := range card.Merge {
+			// 没有并入任何成员的是小计；并入了成员却不齐全，包括只并入自己，才是漏了合并。
+			joined := slices.ContainsFunc(group, func(id string) bool { _, ok := p.JoinedNames[id]; return ok }) ||
+				slices.ContainsFunc(p.Steps, func(s processedStepLog) bool {
+					with, _ := s.Detail["with"].(string)
+					return s.Op == "join" && (slices.Contains(group, with) || slices.Contains(group, sources[with]))
+				})
+			if joined {
+				lacks := slices.DeleteFunc(slices.Clone(group), p.reaches)
+				report.fail(combinedTotalPartial, card.ID, p.ID, "", fmt.Sprintf("%s 合并数据集计算规则 %s「%s」时漏了 %s，合计与占比都不正确。%s请删去这份结果或补齐。",
+					p.ID, card.ID, card.Card.Title, strings.Join(lacks, "、"), mergedNotice(group)))
+				break
+			}
 		}
 	}
-	if len(rv.Implementations) > 0 && len(combinedResults(active, card)) == 0 {
-		report.fail(combinedTotalMissing, card.ID, "", "", fmt.Sprintf("规则 %s「%s」没有纳入全部数据集的结果。%s", card.ID, card.Card.Title, combinedNotice(card.Merge)))
+	if len(rv.Implementations) == 0 {
+		return
+	}
+	for _, group := range card.Merge {
+		if len(combinedResults(active, card, group)) == 0 {
+			report.fail(combinedTotalMissing, card.ID, "", "", fmt.Sprintf("规则 %s「%s」没有纳入全部数据集的结果。%s", card.ID, card.Card.Title, mergedNotice(group)))
+		}
 	}
 }
 
@@ -359,7 +385,7 @@ func checkCombined(card logicCardRef, byID map[string]conclusionDatasetInput, ac
 				p.ID, strings.Join(used, "、"), card.ID, card.Card.Title, combinedNotice(card.Combined)))
 		}
 	}
-	results := combinedResults(active, card)
+	results := combinedResults(active, card, card.Combined)
 	if len(results) == 0 {
 		// 没有任何实现时已由 RULE_NOT_IMPLEMENTED 报告，不重复。
 		if len(rv.Implementations) > 0 {

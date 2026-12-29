@@ -175,8 +175,8 @@ type logicCardRef struct {
 	StatementSource string
 	// Combined 是规则要求先合计再计算的数据集（见 combined_totals.go），没有这类要求时为空。
 	Combined []string
-	// Merge 是润色时整理的步骤要求合并的数据集（见 markMerged）。Combined 已识别时为空。
-	Merge []string
+	// Merge 是润色时整理的步骤要求合并的各组数据集（见 markMerged）。Combined 已识别时为空。
+	Merge [][]string
 }
 
 // verifyProcessing runs the unified checks and every assertion over the

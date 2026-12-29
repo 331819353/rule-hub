@@ -348,6 +348,10 @@ func fillInputs(slot compositeSlot, arg bool, text string, params map[string]any
 			if value == nil {
 				failure = fmt.Errorf("入参「%s」没有取值", name)
 			}
+			// 文案中夹用的字段入参写成字段引用，执行时取该字段的值。
+			if field, ok := value.(compositeFieldName); ok && slot == slotCopy {
+				return "{" + string(field) + "}"
+			}
 			return fmt.Sprint(value)
 		}
 		switch v := value.(type) {

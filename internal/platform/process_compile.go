@@ -31,6 +31,7 @@ const (
 	cellCount                   // 行数
 	cellLiteral                 // 步骤中写明的取值
 	cellCase                    // 分类结果，hit 指明取第几个分支
+	cellPhrase                  // 文案，由 parts 依次拼接；任一部分为空时整段为空
 )
 
 // processCell 描述中间表的一列：怎样在引擎中参与计算，以及怎样还原为业务取值。
@@ -216,6 +217,12 @@ func (c *processCompiler) physical(cell *processCell) []string {
 			out = append(out, c.physical(part)...)
 		}
 		return out
+	case cellPhrase:
+		var out []string
+		for _, part := range cell.parts {
+			out = append(out, c.physical(part)...)
+		}
+		return out
 	}
 	return nil
 }
@@ -260,6 +267,12 @@ func restored(cell *processCell) []string {
 		return []string{cell.sql}
 	case cellCase:
 		out := []string{cell.hit}
+		for _, part := range cell.parts {
+			out = append(out, restored(part)...)
+		}
+		return out
+	case cellPhrase:
+		var out []string
 		for _, part := range cell.parts {
 			out = append(out, restored(part)...)
 		}
@@ -687,16 +700,11 @@ func (c *processCompiler) derive(atom *processAtom, columns []engine.Column, sam
 	}
 	cell := &processCell{form: cellCase}
 	add := func(value any) error {
-		ref, err := deriveValueRef(value, resolve)
-		if err != nil {
-			return datafusion.No("步骤未通过校验")
+		part, err := c.caseValue(value, resolve)
+		if err == nil {
+			cell.parts = append(cell.parts, part)
 		}
-		part := &processCell{form: cellLiteral, value: value}
-		if ref != "" {
-			part = c.lookup(ref)
-		}
-		cell.parts = append(cell.parts, part)
-		return nil
+		return err
 	}
 	hit := "CASE"
 	for j, one := range s.Cases {
@@ -727,13 +735,63 @@ func (c *processCompiler) derive(atom *processAtom, columns []engine.Column, sam
 	for j := range counts {
 		counts[j] = c.measure("COUNT(*) FILTER (WHERE " + cell.hit + " = " + strconv.Itoa(j) + ")")
 	}
+	// 命中了文案却因引用的数值为空而没有内容的行另行计数，供核验提示。
+	var blanks []string
+	for j, part := range cell.parts {
+		if part.form == cellPhrase {
+			sql, err := c.text(part, codeWhole)
+			if err != nil {
+				return err
+			}
+			blanks = append(blanks, "("+cell.hit+" = "+strconv.Itoa(j)+" AND "+sql+" IS NULL)")
+		}
+	}
+	var nulls *int
+	if len(blanks) > 0 {
+		nulls = c.measure("COUNT(*) FILTER (WHERE " + strings.Join(blanks, " OR ") + ")")
+	}
 	c.prog.after = append(c.prog.after, func() {
+		if nulls != nil {
+			detail["nullRows"] = *nulls
+		}
 		for j, entry := range list {
 			entry["rows"] = *counts[j]
 		}
 		detail["defaultRows"] = *counts[len(list)]
 	})
 	return nil
+}
+
+// caseValue 翻译一个分支的取值：固定值、引用的字段、算式，或由它们拼成的文案。算式与 derive 的 expr 一样按 6 位小数取整。
+func (c *processCompiler) caseValue(value any, resolve func(string) (string, bool)) (*processCell, error) {
+	parts, err := parseCaseValue(value, resolve)
+	if err != nil {
+		return nil, datafusion.No("步骤未通过校验")
+	}
+	if parts == nil {
+		return &processCell{form: cellLiteral, value: value}, nil
+	}
+	cells := make([]*processCell, len(parts))
+	for i, part := range parts {
+		switch {
+		case part.field != "":
+			cells[i] = c.lookup(part.field)
+		case part.node != nil:
+			v, err := c.expr(part.node)
+			if err != nil {
+				return nil, err
+			}
+			if cells[i], err = c.settle(v.numeric()); err != nil {
+				return nil, err
+			}
+		default:
+			cells[i] = &processCell{form: cellLiteral, value: part.text}
+		}
+	}
+	if len(cells) == 1 {
+		return cells[0], nil
+	}
+	return &processCell{form: cellPhrase, parts: cells}, nil
 }
 
 // settle 把一个数值按 6 位小数取整后写为一列。
@@ -934,8 +992,10 @@ func (r *renamer) cell(old *processCell) *processCell {
 		}
 	case cellNumber, cellCount:
 		out.sql = r.column(old.sql)
-	case cellCase:
-		out.hit = r.column(old.hit)
+	case cellCase, cellPhrase:
+		if old.form == cellCase {
+			out.hit = r.column(old.hit)
+		}
 		out.parts = make([]*processCell, len(old.parts))
 		for i, part := range old.parts {
 			out.parts[i] = r.cell(part)
@@ -1338,6 +1398,16 @@ func (c *processCompiler) value(cell *processCell, f *processFrame, row int) any
 		if hit := f.ints[cell.hit][row]; hit >= 0 {
 			out = c.value(cell.parts[hit], f, row)
 		}
+	case cellPhrase:
+		text := ""
+		for _, part := range cell.parts {
+			v := c.value(part, f, row)
+			if v == nil {
+				return nil
+			}
+			text += fmt.Sprint(v)
+		}
+		out = text
 	}
 	if cell.transport {
 		return transportScalar(out)

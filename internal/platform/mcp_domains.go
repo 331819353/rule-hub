@@ -213,12 +213,12 @@ func processStepSchema() body {
 					"properties": body{
 						"when":  body{"type": "array", "items": mcpConditionSchema()},
 						"match": body{"type": "string", "enum": []string{"all", "any"}},
-						"value": body{"description": "命中时的取值；写成 \"{字段}\" 时取该字段的值"},
+						"value": body{"description": "命中时的取值：固定值；\"{字段}\" 取该字段的值；文案可夹用字段或算式，如 \"毛利率↓{降幅}%\"、\"增量{round({增量} / 10000, 0)}万元\"。所引用的值为空时整段为空"},
 					},
 					"required": []string{"when", "value"},
 				},
 			},
-			"default": body{"description": "derive：所有分支都未命中时的取值"},
+			"default": body{"description": "derive：所有分支都未命中时的取值，写法同 cases 的 value"},
 			"groupBy": body{"type": "array", "items": body{"type": "string"}, "description": "aggregate / pivot：分组字段"},
 			"metrics": body{
 				"type":        "array",
@@ -784,8 +784,14 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 		}
 		entry["statements"] = checks
 	}
-	if together := ref.together(); len(together) > 0 {
-		entry["combine"] = combinedNotice(together)
+	if len(ref.Combined) > 0 {
+		entry["combine"] = combinedNotice(ref.Combined)
+	} else if len(ref.Merge) > 0 {
+		notices := make([]string, len(ref.Merge))
+		for i, group := range ref.Merge {
+			notices[i] = mergedNotice(group)
+		}
+		entry["combine"] = strings.Join(notices, "\n")
 	}
 	h.cardKind(entry, ref.Card)
 	return entry
@@ -1923,7 +1929,7 @@ func mcpConditionSchema() body {
 		"properties": body{
 			"field": body{"type": "string"},
 			"op":    body{"type": "string", "enum": []string{"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "not_contains", "starts_with", "ends_with", "is_null", "is_not_null"}},
-			"value": body{"description": "比较值；字符串中可写 {param:参数编码} 引用本次参数值"},
+			"value": body{"description": "比较值；可写 {param:参数编码} 引用本次参数值；eq、ne、gt、gte、lt、lte 可写 \"{字段}\" 与同一行的另一字段比较"},
 			"expr":  body{"type": "string", "description": "与 field+op 二选一：成立与否的表达式，可比较字段之间的值，例如 abs({当月利润}) > abs({同期利润}) and {目标} < 0"},
 		},
 	}

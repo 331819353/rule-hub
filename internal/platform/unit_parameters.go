@@ -254,6 +254,14 @@ func substituteParamSteps(steps []mcpProcessStep, params []unitParameter) error 
 				s.Cases[j].Value = v
 			}
 		}
+		// 默认取值与各分支写法相同，同样可以引用参数。
+		if str, ok := s.Default.(string); ok && paramRefPattern.MatchString(str) {
+			v, err := substituteParamValue(str, params)
+			if err != nil {
+				return fmt.Errorf("step %d default: %w", i+1, err)
+			}
+			s.Default = v
+		}
 		for name, value := range s.Args {
 			if str, ok := value.(string); ok && paramRefPattern.MatchString(str) {
 				v, err := substituteParamValue(str, params)

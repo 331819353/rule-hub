@@ -169,3 +169,49 @@ func TestArrangedMergeIsEnforced(t *testing.T) {
 		}
 	}
 }
+
+// TestSeveralMergesAreEnforced 同一规则在国内、海外两种用途中各自合并时，两组都要落实；只做一组或各数据集自减都不能通过。
+func TestSeveralMergesAreEnforced(t *testing.T) {
+	job := func() *unitAnalysisJob {
+		j := combinedJob()
+		one := func(id, dataset, amount string) conclusionDatasetInput {
+			return conclusionDatasetInput{ID: id, Dataset: dataset, Name: dataset, Columns: []engine.Column{{Field: "对象", Label: "对象", Type: "string"}, {Field: "利润", Label: "利润", Type: "decimal"}},
+				Rows: []body{{"对象": dataset, "利润": json.Number(amount)}}}
+		}
+		j.ids = map[string]string{"cn": "d1", "cnPool": "d2", "sea": "d3", "seaPool": "d4"}
+		j.inputs = []conclusionDatasetInput{one("d1", "cn", "100"), one("d2", "cnPool", "30"), one("d3", "sea", "50"), one("d4", "seaPool", "-20")}
+		j.optimization.LogicCards = []engine.RuleCard{{Title: "剔除统筹", Instruction: "管理利润减去统筹预提", Category: engine.CardCalculation,
+			RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"cn", "cnPool", "sea", "seaPool"}}}}
+		flow := func(name, a, b string) engine.DatasetFlow {
+			return engine.DatasetFlow{Name: name, Grain: "一行", Kind: engine.FlowSummary, Datasets: []engine.FlowDataset{{DatasetID: a, Role: "利润"}, {DatasetID: b, Role: "统筹"}},
+				Steps: []engine.FlowStep{{Category: engine.FlowMerge, Text: "合并后相减", Rules: []string{"L1"}}}}
+		}
+		j.optimization.Flows = []engine.DatasetFlow{flow("国内", "cn", "cnPool"), flow("海外", "sea", "seaPool")}
+		return j
+	}
+	keyed := `{"name":"单行","datasets":["d1","d2","d3","d4"],"steps":[{"op":"derive","field":"键","expr":"1"}]}`
+	net := func(name, from, with string) string {
+		return `,{"name":"` + name + `","datasets":["` + from + `"],"input":"单行","steps":[{"op":"join","ruleRef":"L1","with":"单行@` + with + `","on":[{"left":"键"}],"prefix":"统筹_"},
+			{"op":"derive","ruleRef":"L1","field":"剔除后","expr":"{利润} - {统筹_利润}"}]}`
+	}
+	self := `{"recipes":[{"name":"自减","datasets":["d1","d2","d3","d4"],"steps":[{"op":"derive","ruleRef":"L1","field":"剔除后","expr":"{利润} - {利润}"}]}],"outputs":` + planOutputs("自减:对象,剔除后") + `}`
+	for name, tc := range map[string]struct {
+		args  string
+		codes []string
+	}{
+		"自减":   {self, []string{invariantSelfDiff, combinedTotalMissing}},
+		"只做国内": {`{"recipes":[` + keyed + net("国内", "d1", "d2") + `],"outputs":` + planOutputs("国内:对象,剔除后") + `}`, []string{"d3"}},
+		"两组都做": {`{"recipes":[` + keyed + net("国内", "d1", "d2") + net("海外", "d3", "d4") + `],"outputs":[` + strings.Trim(planOutputs("国内:对象,剔除后"), "[]") + `,` + strings.Trim(planOutputs("海外:对象,剔除后"), "[]") + `]}`, nil},
+	} {
+		h := newProcessingPlanHandler(newRuleConfigMCPHandler(job()))
+		text := h.call(t.Context(), "run_processing_plan", json.RawMessage(tc.args)).Content[0].Text
+		if h.passed != (tc.codes == nil) {
+			t.Errorf("%s: %s", name, text)
+		}
+		for _, code := range tc.codes {
+			if !strings.Contains(text, code) {
+				t.Errorf("%s 缺少 %s: %s", name, code, text)
+			}
+		}
+	}
+}
