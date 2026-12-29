@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -20,7 +21,8 @@ import (
 //   - 未命中时的取值写成文字 "null"，会被当作文案输出；
 //   - 把甲指标的计算套用到乙指标的数据集上：用材料毛利率算出「费用率降幅」，会误报费用率优化。
 //   - 对名称取最大值：把前两名的名称汇总成一个时，留下的是字符顺序靠后的，而不是名次靠前的；
-//   - 箭头后面带负号：「↓-1.95%」重复表达了方向，应为「↓1.95%」。
+//   - 箭头后面带负号：「↓-1.95%」重复表达了方向，应为「↓1.95%」；
+//   - 并列的各项中有一项只剩数值：「甲增量5800万、1.1亿、丙3100万」看不出 1.1 亿属于谁。
 //
 // 只检查新的编排，不参与已发布链路的运行核验，以免既有服务因此中断；重新编排时会一并改正。
 
@@ -112,6 +114,8 @@ type fieldTrait struct {
 	percent bool // 以百分数计，例如乘过 100 的比率
 	scaled  bool // 乘过 100 但看不出是比率，规则按百分点计时才算百分数
 	number  bool // 由算式得出，一定是数值
+	bare    bool // 文案字段：至少一个分支以数值开头，没有写明说的是什么
+	labeled bool // 文案字段：至少一个分支在数值之前写了名称
 }
 
 // verdictProblems 逐份检查加工结果的步骤，返回需要改正的写法。同一套步骤用于多个数据集时只报告一次。
@@ -162,6 +166,9 @@ func verdictProblems(processed []*processedDataset, cards []logicCardRef, inputs
 			}
 			if names, _ := step.Detail[namePickKey].([]string); len(names) > 0 {
 				out = append(out, fmt.Sprintf("%s对名称取最大或最小值得到「%s」，同一组内有多个不同名称，留下的只是字符顺序靠后或靠前的一个，会写错对象。需要第几名的名称时，先用 window 的 row_number 算名次，再为每个名次各写一个 cases 字段（名次等于 1 时取「{名称}」，否则为空），分别汇总后在文案中依次写出。", where, strings.Join(names, "、")))
+			}
+			for _, field := range unlabeledItems(step, p, traits) {
+				out = append(out, fmt.Sprintf("%s的文案中，「%s」会只写出数值，前面没有说明是哪一项，读者看不出数值属于谁。按规则原文在每个分支都写上该项的名称，正值与负值的分支都要写，例如「甲贡献{金额}」「甲负贡献{金额}」；或在引用处的前面写上名称。", where, field))
 			}
 			if nullText(step) {
 				out = append(out, where+"把取值写成了文字 null，会被当作文案输出。不需要文字时写空字符串，或省略 default。")
@@ -278,6 +285,99 @@ func readsNumber(step processedStepLog, p *processedDataset) bool {
 	})
 }
 
+// itemList 匹配并列的各项中夹着一项只有数值、而它后面的一项写有名称的写法，例如「甲增量◆万、◆、丙◆万」。
+// ◆ 代表引用的数值；前一项也须写有名称，「同比为◆、◆」这类统一在前面说明的写法不算。
+var itemList = regexp.MustCompile(`\p{Han}[^、，。；：◆]*◆[^、，。；：◆]*、$`)
+
+// nextLabeled 匹配同一并列中后面紧接着写有名称的一项。
+var nextLabeled = regexp.MustCompile(`^[^、，。；：◆]*、\s*\p{Han}`)
+
+// listedTogether 匹配在前面统一说明各项名称的写法，此时后面只列数值是正常的。
+var listedTogether = regexp.MustCompile(`分别|依次|各为`)
+
+// stepValues 返回分类步骤的全部取值模板，含未命中时的取值。解析失败的取值略过。
+func stepValues(step processedStepLog) [][]casePart {
+	values := []any{step.Detail["default"]}
+	cases, _ := step.Detail["cases"].([]body)
+	for _, one := range cases {
+		values = append(values, one["value"])
+	}
+	var out [][]casePart
+	for _, value := range values {
+		if parts, err := parseCaseValue(value, func(name string) (string, bool) { return name, !strings.Contains(name, "{") }); err == nil && len(parts) > 0 {
+			out = append(out, parts)
+		}
+	}
+	return out
+}
+
+// numericField 判断字段是否为数值：由算式得出，或原始列登记为数值类型。
+func numericField(name string, columns []engine.Column, traits map[string]fieldTrait) bool {
+	return traits[name].number || slices.ContainsFunc(columns, func(c engine.Column) bool {
+		return c.Field == name && slices.Contains([]string{"decimal", "number", "integer"}, c.Type)
+	})
+}
+
+// labelTrait 判断文案字段的各分支在第一个数值之前是否写了名称。
+// 分支以另一个文案字段开头时沿用那个字段的性质；开头引用的是名称等文字时视为已写名称。
+func labelTrait(step processedStepLog, columns []engine.Column, traits map[string]fieldTrait) fieldTrait {
+	var out fieldTrait
+	for _, parts := range stepValues(step) {
+		first := parts[0]
+		if first.text != "" && !strings.ContainsFunc(first.text, unicode.IsLetter) && len(parts) > 1 {
+			first = parts[1] // 开头只有「↑」「+」等符号
+		}
+		trait := traits[first.field]
+		switch {
+		case first.text != "":
+			out.labeled = true
+		case first.node != nil || numericField(first.field, columns, traits):
+			out.bare = true
+		case trait.bare || trait.labeled:
+			out.bare, out.labeled = out.bare || trait.bare, out.labeled || trait.labeled
+		default:
+			out.labeled = true
+		}
+	}
+	return out
+}
+
+// unlabeledItems 找出文案中会只剩数值、看不出属于哪一项的引用。两种情形：
+//   - 引用的文案字段有的分支写了名称、有的没写，而引用处前面就是顿号、逗号或分号；
+//   - 并列的各项中，前后两项都写有名称，夹在中间的一项只有数值。
+func unlabeledItems(step processedStepLog, p *processedDataset, traits map[string]fieldTrait) []string {
+	var out []string
+	for _, parts := range stepValues(step) {
+		// 数值统一记作 ◆，便于按标点判断各项的写法。
+		var before strings.Builder
+		for i, part := range parts {
+			if part.text != "" {
+				before.WriteString(part.text)
+				continue
+			}
+			ahead := strings.TrimSpace(before.String())
+			before.WriteString("◆")
+			trait := traits[part.field]
+			bare := part.node != nil || trait.bare || numericField(part.field, p.Columns, traits)
+			clause := ahead[strings.LastIndexAny(ahead, "。；：\n")+1:]
+			if !bare || listedTogether.MatchString(clause) {
+				continue
+			}
+			mixed := trait.bare && trait.labeled && slices.ContainsFunc([]string{"、", "，", "；"}, func(mark string) bool { return strings.HasSuffix(ahead, mark) })
+			after := ""
+			for _, next := range parts[i+1:] {
+				if after += next.text; next.text == "" {
+					after += "◆"
+				}
+			}
+			if name := cmp.Or(part.field, "算式"); (mixed || itemList.MatchString(ahead) && nextLabeled.MatchString(after)) && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
 // nullText 判断分类步骤的取值是否写成了文字 null。
 func nullText(step processedStepLog) bool {
 	isNull := func(v any) bool {
@@ -297,6 +397,10 @@ func applyTraits(step processedStepLog, columns []engine.Column, traits map[stri
 			trait := exprTrait(node, traits)
 			trait.number = true
 			traits[field] = trait
+		} else if field != "" {
+			if trait := labelTrait(step, columns, traits); trait.bare || trait.labeled {
+				traits[field] = trait
+			}
 		}
 	case "aggregate":
 		// 汇总后只剩分组列与指标列；取最大、最小或平均不改变百分数的性质。

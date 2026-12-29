@@ -619,3 +619,39 @@ func TestMergedByMetric(t *testing.T) {
 		}
 	}
 }
+
+// TestUnlabeledItems 并列各项中只剩数值的一项要求补上名称；统一在前面说明、每个分支都有名称或本来就是名称的写法不受影响。
+func TestUnlabeledItems(t *testing.T) {
+	processSocket(t)
+	amount := `{"op":"derive","field":"甲额","expr":"{yl_sj} - {yl_tq}","ruleRef":"L1"},`
+	branch := func(positive string) string {
+		return amount + `{"op":"derive","field":"乙段","ruleRef":"L1","cases":[{"when":[{"field":"甲额","op":"lt","value":0}],"value":"乙负贡献{abs({甲额})}万"},{"when":[{"field":"甲额","op":"gte","value":0}],"value":"` + positive + `"}],"default":""},`
+	}
+	plain := amount + `{"op":"derive","field":"乙段","ruleRef":"L1","cases":[{"when":[{"field":"甲额","op":"is_not_null"}],"value":"{round({甲额}, 0)}万"}],"default":""},`
+	sentence := func(value string) string {
+		return `{"op":"derive","field":"句子","ruleRef":"L1","cases":[{"when":[{"field":"甲额","op":"is_not_null"}],"value":"` + value + `"}],"default":""}`
+	}
+	relay := `{"op":"derive","field":"转引","ruleRef":"L1","cases":[{"when":[{"field":"甲额","op":"is_not_null"}],"value":"{乙段}"}],"default":""},`
+	for name, tc := range map[string]struct{ steps, want string }{
+		"只有负值分支写名称":  {branch("{round({甲额}, 0)}万") + sentence("其中甲增量{甲额}万、{乙段}、丙{甲额}万"), "「乙段」会只写出数值"},
+		"逗号之后":       {branch("{round({甲额}, 0)}万") + sentence("利润增长，{乙段}"), "「乙段」会只写出数值"},
+		"经另一字段转引":    {branch("{round({甲额}, 0)}万") + relay + sentence("其中甲增量{甲额}万、{转引}、丙{甲额}万"), "「转引」会只写出数值"},
+		"夹在有名称的两项之间": {plain + sentence("其中甲增量{甲额}万、{乙段}、丙{甲额}万"), "「乙段」会只写出数值"},
+		"算式夹在中间":     {plain + sentence("其中甲增量{甲额}万、{round({甲额}, 0)}万、丙{甲额}万"), "「算式」会只写出数值"},
+		"两个分支都有名称":   {branch("乙贡献{round({甲额}, 0)}万") + sentence("其中甲增量{甲额}万、{乙段}、丙{甲额}万"), ""},
+		"引用处写了名称":    {plain + sentence("其中甲增量{甲额}万、乙贡献{乙段}、丙{甲额}万"), ""},
+		"前面统一说明":     {plain + sentence("甲乙丙分别为{甲额}万、{乙段}、其余{甲额}万"), ""},
+		"连续列出数值":     {plain + sentence("近三期为{甲额}万、{乙段}、{乙段}"), ""},
+		"列出名称":       {plain + sentence("主要由甲{甲额}万、{entity_name}、丙{甲额}万贡献"), ""},
+	} {
+		p, err := executeMCPProcess("p1", profitInput(), mcpProcessDatasetArgs{Dataset: "d1", Name: "判定", Steps: parseSteps(t, tc.steps)})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		got := strings.Join(verdictProblems([]*processedDataset{p}, []logicCardRef{{ID: "L1", Card: engine.RuleCard{Instruction: "列出各项增量。"}}}, nil), "\n")
+		if tc.want == "" && got != "" || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
