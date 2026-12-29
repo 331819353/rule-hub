@@ -1040,12 +1040,59 @@ func (c *processCompiler) aggregate(atom *processAtom, columns []engine.Column, 
 			}
 		}
 	}
+	picks := map[string]*int{}
+	for _, m := range list {
+		if m.op != "max" && m.op != "min" {
+			continue
+		}
+		n, err := c.namePicks(groups, m.field)
+		if err != nil {
+			return err
+		}
+		picks[m.alias] = n
+	}
+	c.prog.after = append(c.prog.after, func() {
+		var aliases []string
+		for alias, n := range picks {
+			if *n > 0 {
+				aliases = append(aliases, alias)
+			}
+		}
+		// 只在确有问题时写入说明，供 verdictProblems 提示。
+		if slices.Sort(aliases); len(aliases) > 0 {
+			atom.detail[namePickKey] = aliases
+		}
+	})
 	if _, err := c.group(processGrouping{groups: groups, metrics: list, always: true}); err != nil {
 		return err
 	}
 	count := c.rel.count
 	c.prog.after = append(c.prog.after, func() { atom.detail["groups"] = *count })
 	return nil
+}
+
+// namePickKey 是步骤说明中记录「按文字取最值而丢掉其他名称」的指标的键。
+const namePickKey = "namePicks"
+
+// namePicks 登记一个计数：各组内字段的不同名称比组数多出多少，大于 0 表示有的组含多个名称。对这样的字段取最大或最小值，
+// 得到的是字符顺序靠后或靠前的一个，与业务上的名次无关。含数字的文字（日期、期间、编码）本身有先后，单个字符多为等级，均不计入。
+func (c *processCompiler) namePicks(groups []string, field string) (*int, error) {
+	text, err := c.text(c.lookup(field), codeText)
+	if err != nil {
+		return nil, err
+	}
+	key := "''"
+	for _, g := range groups {
+		list, err := c.keys(c.lookup(g))
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range list {
+			key += " || COALESCE(CAST(" + k + " AS VARCHAR), '') || CHR(1)"
+		}
+	}
+	filter := " FILTER (WHERE CHARACTER_LENGTH(" + text + ") > 1 AND TRANSLATE(" + text + ", '0123456789', '') = " + text + ")"
+	return c.measure("COUNT(DISTINCT " + key + " || " + text + ")" + filter + " - COUNT(DISTINCT " + key + ")" + filter), nil
 }
 
 // widened 放宽整数位，使按行数累加不会溢出。

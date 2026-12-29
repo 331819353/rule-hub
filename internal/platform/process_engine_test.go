@@ -374,8 +374,13 @@ func analysisCases() (list []processCase) {
 	return list
 }
 
-// withoutMillis 去掉每次运行不同的耗时。
-func withoutMillis(detail body) body { out := maps.Clone(detail); delete(out, "millis"); return out }
+// withoutMillis 去掉每次运行不同的耗时，以及只供编排提示的名称取最值记录（由 TestNamePicks 核对）。
+func withoutMillis(detail body) body {
+	out := maps.Clone(detail)
+	delete(out, "millis")
+	delete(out, namePickKey)
+	return out
+}
 
 // processDigest 保留行列类型、血缘和步骤说明，忽略耗时。
 func processDigest(v *processedDataset) string {
@@ -882,5 +887,42 @@ func TestProcessEngineUnavailable(t *testing.T) {
 	args.ctx = ctx
 	if _, err, _ := processOnce(t, "/missing/s", input, args, resolve); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+// TestNamePicks 同一组含多个名称却取最大值时须提示；每组只有一个名称、日期与编码、数值、按名次分列的写法不提示。
+func TestNamePicks(t *testing.T) {
+	socket := processSocket(t)
+	input := conclusionDatasetInput{ID: "d1", Dataset: "d1", Name: "区域利润", Columns: []engine.Column{{Field: "区域", Type: "string"}, {Field: "大区", Type: "string"}, {Field: "期间", Type: "string"}, {Field: "增量", Type: "decimal"}},
+		Rows: []body{{"区域": "GEA", "大区": "并购", "期间": "2026-11", "增量": json.Number("2500")}, {"区域": "欧白", "大区": "并购", "期间": "2026-12", "增量": json.Number("2000")}, {"区域": "南亚", "大区": "自有", "期间": "2026-12", "增量": json.Number("1000")}}}
+	pick := func(group, field string) string {
+		return `{"op":"aggregate","groupBy":[` + group + `],"metrics":[{"op":"max","field":"` + field + `","alias":"结果"}]}`
+	}
+	rank := `{"op":"window","partitionBy":[],"orderBy":[{"field":"增量","direction":"desc"}],"windows":[{"alias":"名次","fn":"row_number"}]},`
+	named := func(n string) string {
+		return `{"op":"derive","field":"第` + n + `名","cases":[{"when":[{"field":"名次","op":"eq","value":` + n + `}],"value":"{区域}"}],"default":""},`
+	}
+	for name, tc := range map[string]struct {
+		steps string
+		want  bool
+	}{
+		"不分组":      {pick(``, "区域"), true},
+		"组内有两个名称":  {pick(`"大区"`, "区域"), true},
+		"每组一个名称":   {pick(`"区域"`, "大区"), false},
+		"期间":       {pick(``, "期间"), false},
+		"数值":       {pick(``, "增量"), false},
+		"前两名写进同一列": {rank + `{"op":"derive","field":"贡献","cases":[{"when":[{"field":"名次","op":"lte","value":2}],"value":"{区域}"}],"default":""},` + pick(``, "贡献"), true},
+		"按名次分列":    {rank + named("1") + named("2") + `{"op":"aggregate","groupBy":[],"metrics":[{"op":"max","field":"第1名","alias":"甲"},{"op":"max","field":"第2名","alias":"乙"}]}`, false},
+	} {
+		got, err, _ := processOnce(t, socket, input, mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, tc.steps)}, nil)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if problems := strings.Join(verdictProblems([]*processedDataset{got}, nil, nil), "\n"); strings.Contains(problems, "对名称取最大") != tc.want {
+			t.Errorf("%s: %q", name, problems)
+		}
+		if name == "按名次分列" && (got.Rows[0]["甲"] != "GEA" || got.Rows[0]["乙"] != "欧白") {
+			t.Errorf("%v", got.Rows)
+		}
 	}
 }
