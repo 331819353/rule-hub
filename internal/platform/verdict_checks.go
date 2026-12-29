@@ -19,6 +19,7 @@ import (
 //   - 关联一行也没有匹配：带入的字段全部为空，依赖它们的条件永远不成立；
 //   - 未命中时的取值写成文字 "null"，会被当作文案输出；
 //   - 把甲指标的计算套用到乙指标的数据集上：用材料毛利率算出「费用率降幅」，会误报费用率优化。
+//   - 箭头后面带负号：「↓-1.95%」重复表达了方向，应为「↓1.95%」。
 //
 // 只检查新的编排，不参与已发布链路的运行核验，以免既有服务因此中断；重新编排时会一并改正。
 
@@ -39,6 +40,67 @@ var (
 	// unitDeclined 匹配规则要求不写单位的说法，此时不检查。
 	unitDeclined = regexp.MustCompile(`(?:不|无需|不用|不要|禁止|省略)(?:再)?(?:带|加|写|标注|显示|展示|输出)?(?:出)?(?:单位|%|％|百分号)`)
 )
+
+var (
+	// arrowEnd 匹配以箭头结尾的文字，数值紧跟其后。
+	arrowEnd = regexp.MustCompile(`[↑↓]\s*$`)
+	// arrowMinus 匹配箭头后紧跟负号的数值。
+	arrowMinus = regexp.MustCompile(`([↑↓])(\s*(?:<[^<>]*>\s*)*)[-−－](\d)`)
+)
+
+// signedArrow 返回文案中写在箭头之后、却可能为负的字段。箭头已表示方向，数值须取绝对值。
+// 同一步骤把同一数值分别写在「↑」「↓」之后时必有一方为负；其余按本次结果是否出现负号判断。
+func signedArrow(step processedStepLog, p *processedDataset) string {
+	values := []any{step.Detail["default"]}
+	cases, _ := step.Detail["cases"].([]body)
+	for _, one := range cases {
+		values = append(values, one["value"])
+	}
+	after := map[string]string{}
+	first := ""
+	for _, value := range values {
+		parts, err := parseCaseValue(value, func(name string) (string, bool) { return name, !strings.Contains(name, "{") })
+		if err != nil {
+			continue
+		}
+		for i := 1; i < len(parts); i++ {
+			if parts[i].text != "" || !arrowEnd.MatchString(parts[i-1].text) {
+				continue
+			}
+			name := parts[i].field
+			if name == "" {
+				name = "算式"
+			}
+			if first == "" {
+				first = name
+			}
+			arrow := "↓"
+			if strings.HasSuffix(strings.TrimSpace(parts[i-1].text), "↑") {
+				arrow = "↑"
+			}
+			if !strings.Contains(after[name], arrow) {
+				after[name] += arrow
+			}
+			// 算式各不相同，只按结果判断；已取绝对值的字段两个方向都可以用。
+			if parts[i].field != "" && len(after[name]) > len("↑") && !absoluteField(p, name) {
+				return name
+			}
+		}
+	}
+	field, _ := step.Detail["field"].(string)
+	if first != "" && slices.ContainsFunc(p.Rows, func(row body) bool { return arrowMinus.MatchString(cellText(row[field])) }) {
+		return first
+	}
+	return ""
+}
+
+// absoluteField 判断字段是否由取绝对值的算式得出。
+func absoluteField(p *processedDataset, field string) bool {
+	return slices.ContainsFunc(expandSteps(p.Steps), func(s processedStepLog) bool {
+		expr, _ := s.Detail["expr"].(string)
+		return s.Op == "derive" && s.Detail["field"] == field && strings.Contains(expr, "abs(")
+	})
+}
 
 // nameSeparators 是数据集名称中分隔指标与范围的符号，例如「费用率-国内」。
 var nameSeparators = regexp.MustCompile(`[-－—–·_/|\s]+`)
@@ -93,6 +155,9 @@ func verdictProblems(processed []*processedDataset, cards []logicCardRef, inputs
 			if other := misappliedMetric(step, p, cards, inputs); other != "" {
 				out = append(out, fmt.Sprintf("%s在数据集「%s」上计算「%v」，用的却是该数据集自己的数值，应取自「%s」。这套步骤的 datasets 只填「%s」这类数据集；两个指标都要用时，各写一套步骤再用 join 合并。",
 					where, p.SourceName, step.Detail["field"], other, other))
+			}
+			if field := signedArrow(step, p); field != "" {
+				out = append(out, fmt.Sprintf("%s的文案把「%s」写在箭头之后，数值为负时会写成「↓-3%%」。箭头已表示方向，先用 abs 取绝对值再写入文案。", where, field))
 			}
 			if nullText(step) {
 				out = append(out, where+"把取值写成了文字 null，会被当作文案输出。不需要文字时写空字符串，或省略 default。")

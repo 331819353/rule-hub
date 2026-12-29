@@ -66,6 +66,29 @@ func TestInvariantHierarchyDoubleCount(t *testing.T) {
 	}
 }
 
+// TestInvariantSeparatedMetrics 上级与下级分别计入不同的项时不算重复；同一次汇总中真正把两者相加的项仍要指出。
+func TestInvariantSeparatedMetrics(t *testing.T) {
+	split := []mcpProcessStep{
+		{Op: "derive", Field: "构成", Cases: []mcpDeriveCase{{When: []mcpDatasetFilter{{Field: "ENTITY", Op: "eq", Value: "BU0102"}}, Value: "上级"}}, Default: "下级"},
+		{Op: "derive", Field: "上级利润", Expr: `if({构成} == "上级", {YLSJ}, 0)`},
+		{Op: "derive", Field: "下级利润", Expr: `if({构成} == "下级", {YLSJ}, 0)`},
+	}
+	metrics := []mcpDatasetMetric{{Alias: "上级合计", Op: "sum", Field: "上级利润"}, {Alias: "下级合计", Op: "sum", Field: "下级利润"}}
+	if fails, _ := invariantCodes(t, hierarchyInput(), append(slices.Clone(split), mcpProcessStep{Op: "aggregate", Metrics: metrics})...); len(fails) != 0 {
+		t.Fatalf("分别汇总不算重复：%v", fails)
+	}
+	whole := append(slices.Clone(metrics), mcpDatasetMetric{Alias: "整体合计", Op: "sum", Field: "YLSJ"})
+	p, err := executeMCPProcess("p1", hierarchyInput(), mcpProcessDatasetArgs{Dataset: "d1", Steps: append(slices.Clone(split), mcpProcessStep{Op: "aggregate", Metrics: whole})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report verificationReport
+	checkProcessingInvariants(p, hierarchyInput(), &report)
+	if len(report.Failures) != 1 || report.Failures[0].Code != invariantHierarchy || !strings.Contains(report.Failures[0].Message, "整体合计") {
+		t.Fatalf("真正重复的项须指明：%+v", report.Failures)
+	}
+}
+
 func TestInvariantTotalRowMixed(t *testing.T) {
 	n := func(s string) json.Number { return json.Number(s) }
 	src := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{{Field: "区域", Type: "string"}, {Field: "金额", Type: "decimal"}}, Rows: []body{
