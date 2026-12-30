@@ -21,10 +21,13 @@ type structuredOperand struct {
 	where              *engine.StructuredGroup
 }
 
-// operands 列出对象两侧的汇总，没有第二个字段时只有一侧。
+// operands 列出对象两侧需要从数据中汇总的字段；固定数值与引用的其他指标不需要汇总，不在其中。
 func operands(s engine.StructuredSubject) []structuredOperand {
-	out := []structuredOperand{{s.Aggregation, s.FieldID, s.Where}}
-	if s.Operator != "" {
+	var out []structuredOperand
+	if !strings.HasPrefix(s.FieldID, engine.StructuredMetricRef) {
+		out = append(out, structuredOperand{s.Aggregation, s.FieldID, s.Where})
+	}
+	if s.Operator != "" && s.RightFieldID != "" && !strings.HasPrefix(s.RightFieldID, engine.StructuredMetricRef) {
 		out = append(out, structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere})
 	}
 	return out
@@ -474,17 +477,19 @@ func (c *structuredCompiler) baselines(st *analysisState) []mcpProcessStep {
 			st.bases[key], steps = column, append(steps, window)
 		}
 	}
-	if st.rule.Scoring != nil {
-		for _, item := range st.rule.Scoring.Items {
-			add(item.StructuredGroup)
+	for _, part := range st.rule.ActiveParts() {
+		if part.Scoring != nil {
+			for _, item := range part.Scoring.Items {
+				add(item.StructuredGroup)
+			}
 		}
-	}
-	for _, f := range st.rule.Filters {
-		add(f.StructuredGroup)
-	}
-	for _, tag := range st.rule.Tags {
-		for _, branch := range tag.Cases {
-			add(branch.StructuredGroup)
+		for _, f := range part.Filters {
+			add(f.StructuredGroup)
+		}
+		for _, tag := range part.Tags {
+			for _, branch := range tag.Cases {
+				add(branch.StructuredGroup)
+			}
 		}
 	}
 	return steps

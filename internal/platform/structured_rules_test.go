@@ -270,7 +270,7 @@ func TestStructuredIssues(t *testing.T) {
 			m.Transform = engine.StructuredTransformMoM
 			r.Dimensions, r.Metrics = []string{"region"}, []engine.StructuredMetric{m}
 		}),
-		analysisRule("empty", func(*engine.StructuredRule) {}),
+		analysisRule("empty", func(r *engine.StructuredRule) { r.Dimensions = []string{"region"} }),
 		analysisRule("ok", func(r *engine.StructuredRule) {
 			r.Filters = []engine.StructuredFilter{{StructuredGroup: when("", term("sales", "gt", json.Number("1"))), Action: "keep"}}
 		}),

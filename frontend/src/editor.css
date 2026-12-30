@@ -860,6 +860,22 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .rule-metric-chip[data-active] { --token-line: var(--accent); }
 .rule-metric-editor { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-3); border-radius: var(--radius-group); background: var(--surface-subtle); }
 .rule-metric-editor .rule-where { background: var(--surface); }
+/* 数据集内的业务规则：每条一张浅底卡片，自上而下即执行先后。 */
+.rule-parts { display: grid; flex: 1 1 100%; gap: var(--gap); min-width: 0; margin: 0; padding: 0; list-style: none; }
+.rule-part { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); }
+.rule-part > .rule-mode { justify-self: start; }
+.rule-part[data-disabled] .rule-cases { opacity: .55; }
+.rule-step-body > .rule-gallery { flex: 1 1 100%; min-width: 0; }
+/* 输出字段：选中的为实底胶囊，不输出的为虚线胶囊，一眼可分。 */
+.rule-outputs { display: grid; flex: 1 1 100%; gap: var(--space-2); min-width: 0; }
+.rule-outputs-head, .rule-outputs-list { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.rule-add-inline:disabled { opacity: .5; cursor: default; }
+.rule-output { gap: var(--space-1); max-inline-size: 18rem; padding-inline: 10px 12px; font: inherit; font-weight: var(--weight-label); cursor: pointer; }
+.rule-output svg { flex: none; }
+.rule-output span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule-output[aria-pressed="false"] { --token-line: var(--stroke); border-style: dashed; background: var(--surface); color: var(--secondary); font-weight: var(--weight-normal); }
+.rule-output[data-dragged] { opacity: .5; }
+.rule-output:disabled { cursor: default; }
 .rule-cases { display: grid; flex: 1 1 100%; gap: var(--space-2); min-width: 0; }
 .rule-case { display: flex; align-items: flex-start; gap: var(--space-3); min-width: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); }
 /* 风险等级只给等级名称着色，条件保持原色，避免与条件的胶囊混在一起。 */
@@ -879,6 +895,8 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .rule-more > summary { color: var(--secondary); font-weight: var(--weight-medium); cursor: pointer; }
 .rule-more > summary small { margin-inline-start: var(--space-2); color: var(--muted); font-size: var(--font-caption); font-weight: var(--weight-normal); }
 .rule-more[open] > summary { margin-block-end: var(--space-3); }
+/* 「更多设置」之后还有「输出」一段，留出与其他各段相同的间距。 */
+.rule-more + .rule-step { margin-block-start: var(--space-3); }
 .rule-roles > .rule-field-roles { margin-block-end: var(--space-2); }
 .rule-form input.rule-token-input { min-block-size: 32px; block-size: 32px; }
 @media (max-width: 640px) {

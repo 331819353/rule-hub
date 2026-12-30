@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -63,6 +64,9 @@ const (
 // StructuredSubject 是规则判断的对象：一个字段，或两个字段的四则运算（如 指标/指标），可先按 Aggregation 聚合。
 // Where 与 RightWhere 分别限定两个字段各自统计哪些明细行，例如 退货率 = 金额合计（状态为退货）÷ 金额合计。
 // 字段可以来自关联数据集（见 StructuredRelatedRef），此时在该数据集上单独汇总后再按维度对齐。
+//
+// 运算的第二项也可以是固定数值 RightValue（与 RightFieldID 二选一），用于换算单位，例如 成本 = 成本（万元）合计 × 10000。
+// 分析规则的运算中，两侧还可以引用同一条规则的其他指标（见 StructuredMetricRef），例如 毛利率 = 利润 ÷ 收入合计。
 type StructuredSubject struct {
 	Aggregation  string           `json:"aggregation,omitempty"`
 	FieldID      string           `json:"fieldId"`
@@ -70,6 +74,30 @@ type StructuredSubject struct {
 	Operator     string           `json:"operator,omitempty"`
 	RightFieldID string           `json:"rightFieldId,omitempty"`
 	RightWhere   *StructuredGroup `json:"rightWhere,omitempty"`
+	RightValue   any              `json:"rightValue,omitempty"`
+}
+
+// numberPattern 是固定数值的写法：可带负号与小数，不接受科学计数法与千分位。
+var numberPattern = regexp.MustCompile(`^-?\d{1,15}(\.\d{1,10})?$`)
+
+// Constant 返回运算第二项的固定数值；第二项不是固定数值，或数值尚未填写完整时 ok 为假。
+func (s StructuredSubject) Constant() (text string, ok bool) {
+	if s.Operator == "" || s.RightValue == nil {
+		return "", false
+	}
+	text = strings.TrimSpace(fmt.Sprint(s.RightValue))
+	return text, numberPattern.MatchString(text)
+}
+
+// metricRefs 列出运算两侧引用的其他指标标识。
+func (s StructuredSubject) metricRefs() []string {
+	var out []string
+	for _, ref := range []string{s.FieldID, s.RightFieldID} {
+		if id, ok := strings.CutPrefix(ref, StructuredMetricRef); ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // StructuredCondition 是规则的条件。Value 为比较值（in、not_in 时为数组，top、bottom 时为名次数）；
@@ -123,7 +151,13 @@ const StructuredMetricRef = "metric:"
 const StructuredRelatedRef = "rel:"
 
 // StructuredScoreRef 是引用评分总分的 Ref，用于按总分评级、取舍与排序。
+//
+// 一个数据集有多条业务规则时，后面的规则与排序用「score:规则标识」引用前面某条规则的总分；「score:total」始终指本条规则自己的总分，
+// 用于排序时指最后一条评分规则的总分。
 const StructuredScoreRef = "score:total"
+
+// StructuredScorePrefix 是引用总分的前缀，后接 total 或业务规则的标识。
+const StructuredScorePrefix = "score:"
 
 // RelatedField 拆开关联字段的引用，返回数据集标识与字段标识；不是关联字段时 ok 为假。
 func RelatedField(ref string) (dataset, field string, ok bool) {
@@ -250,7 +284,42 @@ type StructuredSort struct {
 	Direction string `json:"direction,omitempty"`
 }
 
-// StructuredRule 是一条结构化规则，作用于一个数据集，产出一份结果。
+// StructuredPart 是数据集上的一条业务规则：按模板填写评分、取舍与标记。它使用所在数据集配置的维度与指标，
+// 与同一数据集的其他规则写入同一份结果。Name 是作者起的名称；停用的规则不参与计算。
+type StructuredPart struct {
+	ID       string             `json:"partId"`
+	Name     string             `json:"name,omitempty"`
+	Disabled bool               `json:"disabled,omitempty"`
+	Template string             `json:"template,omitempty"`
+	Scoring  *StructuredScoring `json:"scoring,omitempty"`
+	Filters  []StructuredFilter `json:"filters,omitempty"`
+	Tags     []StructuredTag    `json:"tags,omitempty"`
+	HitsOnly bool               `json:"hitsOnly,omitempty"`
+}
+
+// PlacedPart 是一条参与计算的业务规则及其在配置中的路径。
+type PlacedPart struct {
+	StructuredPart
+	Path string
+}
+
+// ActiveParts 按执行的先后列出参与计算的业务规则。直接写在规则上的评分、取舍与标记（一个数据集只能配一条规则时的写法）
+// 视为第一条规则，路径为空，因此已有的配置不需要改写。
+func (r StructuredRule) ActiveParts() []PlacedPart {
+	var out []PlacedPart
+	if r.Scoring != nil || len(r.Filters) > 0 || len(r.Tags) > 0 || r.HitsOnly {
+		out = append(out, PlacedPart{StructuredPart: StructuredPart{Template: r.Template, Scoring: r.Scoring, Filters: r.Filters, Tags: r.Tags, HitsOnly: r.HitsOnly}})
+	}
+	for i, p := range r.Parts {
+		if !p.Disabled {
+			out = append(out, PlacedPart{StructuredPart: p, Path: fmt.Sprintf("/parts/%d", i)})
+		}
+	}
+	return out
+}
+
+// StructuredRule 是一个数据集的规则配置，产出一份结果：范围、维度、指标、排序与输出字段由各条业务规则共用，
+// 业务规则（Parts）从上到下依次执行，前面规则过滤掉的行不再参与后面的判断。
 //
 // 分析规则（Kind 为 analysis）由可增减的子句组成，按固定顺序执行：
 //
@@ -260,6 +329,7 @@ type StructuredSort struct {
 //	Scoring     评分：逐项判断后加总，在取舍之前按全部结果计算
 //	Filters     取舍：保留或过滤满足条件的结果行
 //	Tags        标记：按分支给每行贴一个值；HitsOnly 为真时只留下命中任一分支的行
+//	Parts       业务规则：每条各自按评分、取舍、标记的顺序执行，见 StructuredPart
 //	Sort、Limit 排序与取前几行
 //
 // 趋势规则（Kind 为 trend）使用 Subject、Dimensions、Condition 与 Action，也可带 Scope。
@@ -282,13 +352,27 @@ type StructuredRule struct {
 	Tags          []StructuredTag    `json:"tags,omitempty"`
 	HitsOnly      bool               `json:"hitsOnly,omitempty"`
 	Scoring       *StructuredScoring `json:"scoring,omitempty"`
+	Parts         []StructuredPart   `json:"parts,omitempty"`
 	Sort          []StructuredSort   `json:"sort,omitempty"`
 	Limit         int                `json:"limit,omitempty"`
+	// Outputs 是结果字段的先后与取舍，为空时全部输出。
+	Outputs []StructuredOutput `json:"outputs,omitempty"`
 
 	Subject   StructuredSubject   `json:"subject,omitzero"`
 	Condition StructuredCondition `json:"condition,omitzero"`
 	Action    StructuredAction    `json:"action,omitzero"`
 }
+
+// StructuredOutput 是一个结果字段的设置。Ref 是字段标识、「metric:指标标识」，或平台与作者新增的列「column:列名」。
+// 列表的顺序就是结果中的先后；没有列出的结果字段（如后来新增的指标）排在最后并照常输出，
+// 列出但结果中已经没有的字段不起作用，因此调整规则不会因为输出设置而报错。
+type StructuredOutput struct {
+	Ref    string `json:"ref"`
+	Hidden bool   `json:"hidden,omitempty"`
+}
+
+// StructuredColumnRef 是引用新增列（标记、得分、基准等）时的前缀，后接列名。
+const StructuredColumnRef = "column:"
 
 // Normalized 返回按类型整理后的规则：早期的单句规则中，趋势判断归为趋势规则，其余改写成等价的分析规则
 // （对象成为一个指标，条件与动作成为一次取舍或一列标记）。
@@ -331,6 +415,33 @@ func (r StructuredRule) Metric(id string) (StructuredMetric, bool) {
 		return StructuredMetric{}, false
 	}
 	return r.Metrics[i], true
+}
+
+// MetricOrder 返回指标的计算顺序（各指标在 Metrics 中的序号）：被引用的指标排在引用它的指标之前，其余保持作者的顺序。
+// 指标互相循环引用时 ok 为假；引用不存在的指标由 Problems 报告，这里忽略。
+func (r StructuredRule) MetricOrder() (order []int, ok bool) {
+	const visiting, done = 1, 2
+	state := make([]int, len(r.Metrics))
+	var visit func(i int) bool
+	visit = func(i int) bool {
+		if state[i] != 0 {
+			return state[i] == done
+		}
+		state[i] = visiting
+		for _, id := range r.Metrics[i].metricRefs() {
+			if j := slices.IndexFunc(r.Metrics, func(m StructuredMetric) bool { return m.ID == id }); j >= 0 && !visit(j) {
+				return false
+			}
+		}
+		state[i], order = done, append(order, i)
+		return true
+	}
+	for i := range r.Metrics {
+		if !visit(i) {
+			return nil, false
+		}
+	}
+	return order, true
 }
 
 // Structured 判断分析单元是否以结构化方式配置规则。
@@ -416,6 +527,8 @@ func (r StructuredRule) Problems() []Issue {
 	if slices.Index(r.Dimensions, "") >= 0 || len(slices.Compact(slices.Sorted(slices.Values(r.Dimensions)))) != len(r.Dimensions) {
 		fail("/dimensions", "维度不能为空或重复")
 	}
+	// scores 是当前位置可以引用的总分，随检查到的业务规则更新（见 analysisProblems）。
+	scores := map[string]bool{}
 	// group 检查一组条件：引用、条件与取值是否齐全；ranked 表示这里能否使用排名条件。
 	var group func(path string, g StructuredGroup, ranked bool)
 	group = func(path string, g StructuredGroup, ranked bool) {
@@ -442,10 +555,10 @@ func (r StructuredRule) Problems() []Issue {
 			} else if _, ok := r.Metric(id); metric && !ok {
 				fail(at+"/ref", "条件引用的指标已不存在，请重新选择")
 			}
-			if t.Ref == StructuredScoreRef && (r.Scoring == nil || strings.HasPrefix(path, "/scoring")) {
-				fail(at+"/ref", "这里不能按总分判断，请选择字段或指标")
+			if strings.HasPrefix(t.Ref, StructuredScorePrefix) && !scores[t.Ref] {
+				fail(at+"/ref", "这里不能按这个总分判断：只能使用本条规则或排在前面、已启用的评分规则的总分")
 			}
-			if t.Base != nil && (t.Ref == StructuredScoreRef || t.Base.Ref == StructuredScoreRef) {
+			if t.Base != nil && (strings.HasPrefix(t.Ref, StructuredScorePrefix) || strings.HasPrefix(t.Base.Ref, StructuredScorePrefix)) {
 				fail(at+"/base/type", "总分只能与固定数值比较")
 				continue
 			}
@@ -491,7 +604,7 @@ func (r StructuredRule) Problems() []Issue {
 	rows := func(path string, g StructuredGroup) {
 		group(path, g, false)
 		for i, t := range g.Terms() {
-			if t.Ref == StructuredScoreRef || strings.HasPrefix(t.Ref, StructuredMetricRef) || t.Base != nil && strings.HasPrefix(t.Base.Ref, StructuredMetricRef) {
+			if strings.HasPrefix(t.Ref, StructuredScorePrefix) || strings.HasPrefix(t.Ref, StructuredMetricRef) || t.Base != nil && strings.HasPrefix(t.Base.Ref, StructuredMetricRef) {
 				fail(fmt.Sprintf("%s/conditions/%d/ref", path, i), "范围条件只能判断数据集的字段")
 			}
 		}
@@ -517,9 +630,16 @@ func (r StructuredRule) Problems() []Issue {
 	if !slices.Contains(structuredTemplates, r.Template) {
 		fail("/template", "业务规则模板无效")
 	}
+	outputs := map[string]bool{}
+	for i, o := range r.Outputs {
+		if o.Ref == "" || outputs[o.Ref] {
+			fail(fmt.Sprintf("/outputs/%d", i), "输出字段不能为空或重复")
+		}
+		outputs[o.Ref] = true
+	}
 	r.relatedProblems(fail)
 	if r.Kind == StructuredKindAnalysis {
-		r.analysisProblems(fail, group)
+		r.analysisProblems(fail, group, scores)
 		for i, m := range r.Metrics {
 			wheres(fmt.Sprintf("/metrics/%d", i), m.StructuredSubject)
 		}
@@ -592,7 +712,7 @@ func (r StructuredRule) Problems() []Issue {
 func (r StructuredRule) References() []string {
 	var out []string
 	add := func(ref string) {
-		if ref != "" && ref != StructuredScoreRef && !strings.HasPrefix(ref, StructuredMetricRef) {
+		if ref != "" && !strings.HasPrefix(ref, StructuredScorePrefix) && !strings.HasPrefix(ref, StructuredMetricRef) {
 			out = append(out, ref)
 		}
 	}
@@ -623,17 +743,19 @@ func (r StructuredRule) References() []string {
 	for _, m := range r.Metrics {
 		subject(m.StructuredSubject)
 	}
-	for _, f := range r.Filters {
-		group(&f.StructuredGroup)
-	}
-	for _, t := range r.Tags {
-		for _, c := range t.Cases {
-			group(&c.StructuredGroup)
+	for _, part := range r.ActiveParts() {
+		for _, f := range part.Filters {
+			group(&f.StructuredGroup)
 		}
-	}
-	if r.Scoring != nil {
-		for _, item := range r.Scoring.Items {
-			group(&item.StructuredGroup)
+		for _, t := range part.Tags {
+			for _, c := range t.Cases {
+				group(&c.StructuredGroup)
+			}
+		}
+		if part.Scoring != nil {
+			for _, item := range part.Scoring.Items {
+				group(&item.StructuredGroup)
+			}
 		}
 	}
 	for _, s := range r.Sort {
@@ -716,14 +838,12 @@ func structuredLabelProblem(label string) bool {
 	return label != strings.TrimSpace(label) || strings.HasPrefix(label, "_") || strings.ContainsAny(label, "{}[]@·") || len([]rune(label)) > 20
 }
 
-// analysisProblems 检查分析规则的各个子句。fail 与 group 由 Problems 提供。
-func (r StructuredRule) analysisProblems(fail func(path, message string), group func(string, StructuredGroup, bool)) {
+// analysisProblems 检查分析规则的各个子句。fail 与 group 由 Problems 提供；scores 是 group 判断总分能否引用所用的集合，
+// 检查到每条业务规则时更新为它可以引用的总分。
+func (r StructuredRule) analysisProblems(fail func(path, message string), group func(string, StructuredGroup, bool), scores map[string]bool) {
 	grouped := r.Grouped()
 	if structuredLabelProblem(r.Name) {
 		fail("/name", "结果名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
-	}
-	if len(r.Metrics) == 0 && len(r.Filters) == 0 && len(r.Tags) == 0 && r.Scoring == nil && len(r.Sort) == 0 && r.Limit == 0 && (r.Scope == nil || len(r.Scope.Conditions) == 0) {
-		fail("/metrics", "规则还没有内容：请添加范围条件、指标、结果条件、标记或排序")
 	}
 	if len(r.Dimensions) > 0 && len(r.Metrics) == 0 {
 		fail("/metrics", "选了维度后请至少添加一个指标")
@@ -744,8 +864,23 @@ func (r StructuredRule) analysisProblems(fail func(path, message string), group 
 		if !slices.Contains(structuredAggregations, m.Aggregation) || !slices.Contains(structuredArithmetic, m.Operator) || !slices.Contains(structuredTransforms, m.Transform) {
 			fail(at, "指标的聚合方式、运算或变换无效")
 		}
-		if (m.Operator == "") != (m.RightFieldID == "") {
-			fail(at+"/rightFieldId", "两个字段运算时须同时选择运算符与第二个字段")
+		if number, ok := m.Constant(); m.Operator != "" && m.RightValue != nil {
+			if zero := strings.Trim(number, "-0.") == ""; m.RightFieldID != "" {
+				fail(at+"/rightFieldId", "运算的第二项只能是字段、指标或固定数值中的一种")
+			} else if !ok {
+				fail(at+"/rightValue", "请填写参与运算的固定数值，例如 10000")
+			} else if zero && m.Operator == "/" {
+				fail(at+"/rightValue", "不能除以 0")
+			}
+		} else if (m.Operator == "") != (m.RightFieldID == "") {
+			fail(at+"/rightFieldId", "请选择运算的第二项：字段、已有的指标或固定数值")
+		}
+		for _, id := range m.metricRefs() {
+			if _, ok := r.Metric(id); !ok {
+				fail(at+"/fieldId", "参与运算的指标已不存在，请重新选择")
+			} else if m.Operator == "" {
+				fail(at+"/operator", "引用已有的指标时须选择运算")
+			}
 		}
 		if grouped && m.Aggregation == StructuredAggNone {
 			fail(at+"/aggregation", "分组统计时每个指标都须选择聚合方式（如合计、平均值）")
@@ -760,50 +895,18 @@ func (r StructuredRule) analysisProblems(fail func(path, message string), group 
 			fail(at+"/name", "指标名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
 		}
 	}
-	if s := r.Scoring; s != nil {
-		if structuredLabelProblem(s.Label) {
-			fail("/scoring/label", "总分列的名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
-		}
-		if len(s.Items) == 0 {
-			fail("/scoring/items", "请至少添加一个评分项")
-		}
-		for i, item := range s.Items {
-			at := fmt.Sprintf("/scoring/items/%d", i)
-			group(at, item.StructuredGroup, true)
-			if structuredLabelProblem(item.Name) {
-				fail(at+"/name", "评分项名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
-			}
-			if item.Points == 0 {
-				fail(at+"/points", "请填写评分项的分值，扣分填负数")
-			}
-		}
+	if _, ok := r.MetricOrder(); !ok {
+		fail("/metrics", "指标之间循环引用，无法计算：请让其中一个指标改用字段")
 	}
-	if r.HitsOnly && len(r.Tags) == 0 {
-		fail("/hitsOnly", "没有分类、标签或风险等级时，不能只列出命中的结果")
+	labels, partIDs := map[string]bool{}, map[string]bool{}
+	for i, part := range r.Parts {
+		if part.ID == "" || part.ID == "total" || partIDs[part.ID] || strings.ContainsAny(part.ID, ": ") {
+			fail(fmt.Sprintf("/parts/%d/partId", i), "业务规则的标识须有效且唯一")
+		}
+		partIDs[part.ID] = true
 	}
-	for i, f := range r.Filters {
-		at := fmt.Sprintf("/filters/%d", i)
-		group(at, f.StructuredGroup, true)
-		if f.Action != StructuredActionKeep && f.Action != StructuredActionDrop {
-			fail(at+"/action", "请选择保留或过滤")
-		}
-	}
-	labels := map[string]bool{}
-	for i, t := range r.Tags {
-		at := fmt.Sprintf("/tags/%d", i)
-		if strings.TrimSpace(t.Label) == "" || structuredLabelProblem(t.Label) || labels[t.Label] {
-			fail(at+"/label", "请填写标记列的名称：不重复，最多 20 个字符，不以下划线开头，不含 {}[]@·")
-		}
-		labels[t.Label] = true
-		if len(t.Cases) == 0 {
-			fail(at+"/cases", "请至少添加一个标记分支")
-		}
-		for j, c := range t.Cases {
-			group(fmt.Sprintf("%s/cases/%d", at, j), c.StructuredGroup, true)
-			if strings.TrimSpace(c.Value) == "" {
-				fail(fmt.Sprintf("%s/cases/%d/value", at, j), "请填写这个分支的标记值")
-			}
-		}
+	for _, part := range r.ActiveParts() {
+		r.partProblems(part, labels, fail, group, scores)
 	}
 	for i, o := range r.Sort {
 		at := fmt.Sprintf("/sort/%d", i)
@@ -811,8 +914,8 @@ func (r StructuredRule) analysisProblems(fail func(path, message string), group 
 			fail(at+"/ref", "请选择排序依据")
 		} else if _, ok := r.Metric(id); metric && !ok {
 			fail(at+"/ref", "排序引用的指标已不存在，请重新选择")
-		} else if o.Ref == StructuredScoreRef && r.Scoring == nil {
-			fail(at+"/ref", "规则没有评分，不能按总分排序")
+		} else if strings.HasPrefix(o.Ref, StructuredScorePrefix) && !scores[o.Ref] {
+			fail(at+"/ref", "排序引用的评分规则已不存在或已停用，请重新选择")
 		}
 		if o.Direction != "" && o.Direction != "asc" && o.Direction != "desc" {
 			fail(at+"/direction", "排序方向只能是升序或降序")
@@ -821,6 +924,75 @@ func (r StructuredRule) analysisProblems(fail func(path, message string), group 
 	if r.Limit < 0 || r.Limit > 10000 {
 		fail("/limit", "取前几行须在 1 到 10000 之间")
 	}
+}
+
+// partProblems 检查一条业务规则。labels 是各规则已使用的标记列名称，同一份结果中不能重复；
+// scores 是可以引用的总分：检查时加入本条规则的，检查完后保留，供后面的规则与排序引用。
+func (r StructuredRule) partProblems(part PlacedPart, labels map[string]bool, fail func(path, message string), group func(string, StructuredGroup, bool), scores map[string]bool) {
+	report := fail
+	fail = func(path, message string) { report(part.Path+path, message) }
+	check := func(path string, g StructuredGroup) { group(part.Path+path, g, true) }
+	if !slices.Contains(structuredTemplates, part.Template) && part.Path != "" {
+		fail("/template", "业务规则模板无效")
+	}
+	if structuredLabelProblem(part.Name) {
+		fail("/name", "规则名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
+	}
+	if part.Scoring == nil && len(part.Filters) == 0 && len(part.Tags) == 0 && !part.HitsOnly {
+		fail("/template", "这条规则还没有内容，请添加判断条件或移除它")
+	}
+	own := scores[StructuredScoreRef]
+	delete(scores, StructuredScoreRef)
+	if s := part.Scoring; s != nil {
+		if structuredLabelProblem(s.Label) {
+			fail("/scoring/label", "总分列的名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
+		}
+		if len(s.Items) == 0 {
+			fail("/scoring/items", "请至少添加一个评分项")
+		}
+		for i, item := range s.Items {
+			at := fmt.Sprintf("/scoring/items/%d", i)
+			check(at, item.StructuredGroup)
+			if structuredLabelProblem(item.Name) {
+				fail(at+"/name", "评分项名称最多 20 个字符，不以下划线开头，不含 {}[]@·")
+			}
+			if item.Points == 0 {
+				fail(at+"/points", "请填写评分项的分值，扣分填负数")
+			}
+		}
+		scores[StructuredScoreRef] = true
+	}
+	if part.HitsOnly && len(part.Tags) == 0 {
+		fail("/hitsOnly", "没有分类、标签或风险等级时，不能只列出命中的结果")
+	}
+	for i, f := range part.Filters {
+		at := fmt.Sprintf("/filters/%d", i)
+		check(at, f.StructuredGroup)
+		if f.Action != StructuredActionKeep && f.Action != StructuredActionDrop {
+			fail(at+"/action", "请选择保留或过滤")
+		}
+	}
+	for i, t := range part.Tags {
+		at := fmt.Sprintf("/tags/%d", i)
+		if strings.TrimSpace(t.Label) == "" || structuredLabelProblem(t.Label) || labels[t.Label] {
+			fail(at+"/label", "请填写结果列的名称：同一数据集的各条规则之间不能重复，最多 20 个字符，不以下划线开头，不含 {}[]@·")
+		}
+		labels[t.Label] = true
+		if len(t.Cases) == 0 {
+			fail(at+"/cases", "请至少添加一个标记分支")
+		}
+		for j, c := range t.Cases {
+			check(fmt.Sprintf("%s/cases/%d", at, j), c.StructuredGroup)
+			if strings.TrimSpace(c.Value) == "" {
+				fail(fmt.Sprintf("%s/cases/%d/value", at, j), "请填写这个分支的标记值")
+			}
+		}
+	}
+	if part.Scoring != nil && part.ID != "" {
+		scores[StructuredScorePrefix+part.ID] = true
+	}
+	// 没有评分的规则不影响排序引用的「最后一条评分规则的总分」。
+	scores[StructuredScoreRef] = own || part.Scoring != nil
 }
 
 // blankValue 判断比较值是否没有填写。

@@ -62,7 +62,16 @@ type structuredPlan struct {
 	Recipes   []structuredRecipe
 	Sentences map[string]string
 	Refs      map[string]string
-	Issues    []engine.Issue
+	// Columns 是各规则可以输出的全部结果字段（含设为不输出的），按结果中的先后排列，供页面点选。
+	Columns map[string][]structuredColumn
+	Issues  []engine.Issue
+}
+
+// structuredColumn 是一个可以输出的结果字段：Ref 的写法见 engine.StructuredOutput，Hidden 表示设为不输出。
+type structuredColumn struct {
+	Ref    string `json:"ref"`
+	Name   string `json:"name"`
+	Hidden bool   `json:"hidden,omitempty"`
 }
 
 var (
@@ -122,6 +131,8 @@ type structuredCompiler struct {
 	helpers []structuredRecipe
 	wheres  map[string]string
 	names   map[string]string
+	// metrics 是当前规则已算出的指标，供其他指标的运算引用。
+	metrics map[string]structuredTarget
 }
 
 // fail 记录当前规则无法映射的原因。
@@ -141,7 +152,7 @@ func (c *structuredCompiler) column(id, suffix, what string) (engine.Column, boo
 // compileStructuredRules 把启用的规则映射为加工步骤：每条规则一套步骤、一份结果。datasets 是可用的数据集；
 // 规则引用的数据集不在其中时记入 Issues。规则的链路编号按启用且可映射的顺序为 L1、L2…，与由规则文字生成的规则卡片编号一致。
 func compileStructuredRules(rules []engine.StructuredRule, datasets []structuredDataset) structuredPlan {
-	plan := structuredPlan{Sentences: map[string]string{}, Refs: map[string]string{}}
+	plan := structuredPlan{Sentences: map[string]string{}, Refs: map[string]string{}, Columns: map[string][]structuredColumn{}}
 	byDataset := map[string]*structuredDataset{}
 	for i := range datasets {
 		byDataset[datasets[i].ID] = &datasets[i]
@@ -195,9 +206,14 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 				base = summaryRecipeName(c.dimensionNames(rule))
 			}
 			// 选了模板的规则按模板命名，如「按门店评分结果」，多条规则的结果一眼可分。
-			if kind := structuredResultNames[rule.Template]; kind != "" {
+			// 有多条业务规则时，结果由它们共同决定，不按其中一条命名。
+			if active := rule.ActiveParts(); len(active) == 1 && structuredResultNames[active[0].Template] != "" {
+				kind := structuredResultNames[active[0].Template]
 				base = strings.NewReplacer("汇总结果", kind, "明细结果", "明细"+kind).Replace(base)
 			}
+		}
+		if len(c.issues) == 0 {
+			plan.Columns[rule.RuleID] = c.outputs(rule, &recipe, &sentence)
 		}
 		if len(c.issues) > 0 {
 			// 同一处问题在生成文字与步骤时各会发现一次，只报一次。
@@ -228,6 +244,71 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 		plan.Recipes = append(plan.Recipes, recipe)
 	}
 	return plan
+}
+
+// outputs 按规则的输出设置取舍并排列结果字段，返回全部可选的字段。排序与取前在此之前完成，因此可以引用不输出的字段。
+// 隐藏了区分各行的字段（维度或唯一键）时，结果不再声明行粒度，每行按独立的记录处理，不会被当作重复。
+// 设置与默认一致时不增加步骤；有字段不输出时在文字表述中写明结果包含哪些字段。
+func (c *structuredCompiler) outputs(rule engine.StructuredRule, recipe *structuredRecipe, sentence *string) []structuredColumn {
+	refs := map[string]string{} // 列名 → 引用
+	for id, target := range c.metrics {
+		// 两个指标算出同一列时取标识较小的一个，保证每次结果一致。
+		if ref := engine.StructuredMetricRef + id; refs[target.column] == "" || ref < refs[target.column] {
+			refs[target.column] = ref
+		}
+	}
+	for id, col := range c.byID {
+		if c.linkOf(id) == nil || refs[col.Field] == "" {
+			refs[col.Field] = id
+		}
+	}
+	order := map[string]int{}
+	for i, o := range rule.Outputs {
+		order[o.Ref] = i
+	}
+	columns := make([]structuredColumn, 0, len(recipe.Fields))
+	for _, name := range recipe.Fields {
+		ref := cmp.Or(refs[name], engine.StructuredColumnRef+name)
+		i, listed := order[ref]
+		columns = append(columns, structuredColumn{Ref: ref, Name: name, Hidden: listed && rule.Outputs[i].Hidden})
+	}
+	// 没有列出的字段排在最后，彼此保持原来的先后。
+	slices.SortStableFunc(columns, func(a, b structuredColumn) int {
+		at := func(col structuredColumn) int {
+			if i, ok := order[col.Ref]; ok {
+				return i
+			}
+			return len(rule.Outputs)
+		}
+		return cmp.Compare(at(a), at(b))
+	})
+	var fields []string
+	for _, col := range columns {
+		if !col.Hidden {
+			fields = append(fields, col.Name)
+		}
+	}
+	switch {
+	case len(fields) == 0:
+		c.fail("/outputs", "请至少选择一个输出字段")
+		return columns
+	case slices.Equal(fields, recipe.Fields):
+		return columns
+	}
+	if len(fields) < len(recipe.Fields) {
+		if len(fields) <= 8 {
+			*sentence += "；结果只输出「" + strings.Join(fields, "、") + "」"
+		} else {
+			*sentence += fmt.Sprintf("；结果只输出 %d 个字段", len(fields))
+		}
+	}
+	pick := c.step("select")
+	pick.Fields = fields
+	recipe.Steps, recipe.Fields = append(recipe.Steps, pick), fields
+	if slices.ContainsFunc(recipe.Grain, func(name string) bool { return !slices.Contains(fields, name) }) {
+		recipe.Grain = nil
+	}
+	return columns
 }
 
 // newStructuredCompiler 建立一个数据集的编译器，按字段标识索引字段。
@@ -299,14 +380,27 @@ func (c *structuredCompiler) operandAlias(o structuredOperand) string {
 	return name
 }
 
-// subjectAlias 是规则对象在结果中的列名：单个字段为聚合后的列名，两个字段运算时如「销售额合计与成本合计之比」。
+// sideColumn 是运算一侧所在的列：引用其他指标时是该指标的结果列，否则是字段聚合后的列。
+func (c *structuredCompiler) sideColumn(o structuredOperand) string {
+	if id, ok := strings.CutPrefix(o.field, engine.StructuredMetricRef); ok {
+		return c.metrics[id].column
+	}
+	return c.operandAlias(o)
+}
+
+// subjectAlias 是规则对象在结果中的列名：单个字段为聚合后的列名，两项运算时如「销售额合计与成本合计之比」「成本合计乘10000」。
 func (c *structuredCompiler) subjectAlias(s engine.StructuredSubject) string {
-	sides := operands(s)
-	name := c.operandAlias(sides[0])
+	name := c.sideColumn(structuredOperand{s.Aggregation, s.FieldID, s.Where})
 	if s.Operator == "" {
 		return name
 	}
-	name += structuredArithmeticNames[s.Operator] + c.operandAlias(sides[1])
+	if number, ok := s.Constant(); ok {
+		if s.Operator == "/" {
+			return name + "除以" + number
+		}
+		return name + structuredArithmeticNames[s.Operator] + number
+	}
+	name += structuredArithmeticNames[s.Operator] + c.sideColumn(structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere})
 	if s.Operator == "/" {
 		name += "之比"
 	}
@@ -315,11 +409,8 @@ func (c *structuredCompiler) subjectAlias(s engine.StructuredSubject) string {
 
 // subjectText 是对象的文字表述，并检查字段是否存在、类型是否与聚合及运算相符。suffix 是对象在规则中的路径。
 func (c *structuredCompiler) subjectText(s engine.StructuredSubject, suffix string) (string, bool) {
-	left, ok := c.column(s.FieldID, suffix+"/fieldId", "所选的指标或属性")
-	if !ok {
-		return "", false
-	}
 	agg := structuredAggNames[s.Aggregation]
+	counted := s.Aggregation == engine.StructuredAggCount || s.Aggregation == engine.StructuredAggCountDistinct
 	// operand 是一侧的文字：关联数据集的字段注明数据集，带统计条件时在后面写明只统计哪些明细。
 	operand := func(id string, col engine.Column, where *engine.StructuredGroup, at string) string {
 		text := "「" + col.Field + "」" + agg
@@ -342,24 +433,39 @@ func (c *structuredCompiler) subjectText(s engine.StructuredSubject, suffix stri
 		}
 		return text
 	}
-	if (s.Aggregation == engine.StructuredAggSum || s.Aggregation == engine.StructuredAggAvg) && !engine.NumericFieldType(left.Type) {
-		c.fail(suffix+"/aggregation", "「%s」不是数值，不能求%s", left.Field, agg)
-	}
-	text := operand(s.FieldID, left, s.Where, suffix+"/where")
-	if s.Operator != "" {
-		right, ok := c.column(s.RightFieldID, suffix+"/rightFieldId", "参与运算的第二个指标")
+	// side 是运算一侧的文字：引用其他指标时写它的结果列；尚未算出时（汇总前的检查）只确认写法，不检查类型。
+	side := func(id string, where *engine.StructuredGroup, at, whereAt, what string) (string, bool) {
+		if ref, ok := strings.CutPrefix(id, engine.StructuredMetricRef); ok {
+			target, known := c.metrics[ref]
+			if known && !target.numeric {
+				c.fail(suffix+"/operator", "%s不是数值，不能参与运算", target.text)
+			}
+			return target.text, true
+		}
+		col, ok := c.column(id, at, what)
 		if !ok {
 			return "", false
 		}
-		for _, col := range []engine.Column{left, right} {
-			// 计数的结果总是数值，其余聚合与逐行运算都要求字段本身是数值。
-			if !engine.NumericFieldType(col.Type) && s.Aggregation != engine.StructuredAggCount && s.Aggregation != engine.StructuredAggCountDistinct {
-				c.fail(suffix+"/operator", "「%s」不是数值，不能参与运算", col.Field)
-			}
+		switch {
+		case engine.NumericFieldType(col.Type) || counted:
+		case s.Aggregation == engine.StructuredAggSum || s.Aggregation == engine.StructuredAggAvg:
+			c.fail(suffix+"/aggregation", "「%s」不是数值，不能求%s", col.Field, agg)
+		case s.Operator != "":
+			c.fail(suffix+"/operator", "「%s」不是数值，不能参与运算", col.Field)
 		}
-		text += " " + s.Operator + " " + operand(s.RightFieldID, right, s.RightWhere, suffix+"/rightWhere")
+		return operand(id, col, where, whereAt), true
 	}
-	return text, true
+	text, ok := side(s.FieldID, s.Where, suffix+"/fieldId", suffix+"/where", "所选的指标或属性")
+	if !ok || s.Operator == "" {
+		return text, ok
+	}
+	right, constant := s.Constant()
+	if !constant {
+		if right, ok = side(s.RightFieldID, s.RightWhere, suffix+"/rightFieldId", suffix+"/rightWhere", "参与运算的第二个指标"); !ok {
+			return "", false
+		}
+	}
+	return text + " " + s.Operator + " " + right, true
 }
 
 // termText 是一个条件的文字表述（不含对象），并检查条件是否适用于对象的类型。
@@ -462,14 +568,21 @@ func (c *structuredCompiler) step(op string) mcpProcessStep {
 	return mcpProcessStep{Op: op, RuleRef: c.ref}
 }
 
-// arithmetic 在当前字段上派生两个字段的运算结果，返回列名与需要追加的步骤；同一运算只派生一次。name 不为空时用作列名。
+// arithmetic 在当前字段上派生两项（字段、其他指标或固定数值）的运算结果，返回列名与需要追加的步骤；
+// 同一运算只派生一次。name 不为空时用作列名。
 func (c *structuredCompiler) arithmetic(s engine.StructuredSubject, name string, frame *structuredFrame) (string, []mcpProcessStep) {
-	sides := operands(s)
-	left := c.operandAlias(sides[0])
+	left := c.sideColumn(structuredOperand{s.Aggregation, s.FieldID, s.Where})
 	if s.Operator == "" {
 		return left, nil
 	}
-	expr := "{" + left + "} " + s.Operator + " {" + c.operandAlias(sides[1]) + "}"
+	right := "{" + c.sideColumn(structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere}) + "}"
+	if number, ok := s.Constant(); ok {
+		// 负数加括号，避免与前面的运算符连在一起。
+		if right = number; strings.HasPrefix(number, "-") {
+			right = "(" + number + ")"
+		}
+	}
+	expr := "{" + left + "} " + s.Operator + " " + right
 	if existing, ok := frame.derived[expr]; ok && name == "" {
 		return existing, nil
 	}
@@ -560,8 +673,8 @@ type analysisState struct {
 	grouped bool
 	// bases 是已算好的动态基准到列名的对应。
 	bases map[string]string
-	// score 是评分的总分列，没有评分时列名为空。
-	score structuredTarget
+	// scores 是各条评分规则的总分列，键为引用总分的写法（见 engine.StructuredScoreRef）。
+	scores map[string]structuredTarget
 }
 
 // target 解析条件或排序的引用：指标取它的结果列（带变换时为变换后的列），字段须在当前结果中（分组后只剩维度）。
@@ -570,8 +683,9 @@ func (c *structuredCompiler) target(st *analysisState, ref, suffix string) (stru
 		t, found := st.metrics[id]
 		return t, found
 	}
-	if ref == engine.StructuredScoreRef {
-		return st.score, st.score.column != ""
+	if strings.HasPrefix(ref, engine.StructuredScorePrefix) {
+		t, found := st.scores[ref]
+		return t, found
 	}
 	col, ok := c.column(ref, suffix, "条件或排序引用的字段")
 	if !ok {
@@ -696,7 +810,8 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 	for _, col := range c.ds.Columns {
 		frame.fields = append(frame.fields, col.Field)
 	}
-	st := &analysisState{rule: rule, frame: frame, metrics: map[string]structuredTarget{}, grouped: rule.Grouped()}
+	st := &analysisState{rule: rule, frame: frame, metrics: map[string]structuredTarget{}, scores: map[string]structuredTarget{}, grouped: rule.Grouped()}
+	c.metrics = st.metrics
 	var parts []string
 	parts = append(parts, c.relatedText()...)
 	if text := c.scopeText(rule); text != "" {
@@ -749,8 +864,10 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		steps = append(steps, c.relatedMetrics(rule, dims, frame)...)
 		grain = dims
 	}
-	for i, m := range rule.Metrics {
-		at := fmt.Sprintf("/metrics/%d", i)
+	// 被引用的指标先算；循环引用已由规则检查报告。
+	order, _ := rule.MetricOrder()
+	for _, i := range order {
+		m, at := rule.Metrics[i], fmt.Sprintf("/metrics/%d", i)
 		text, ok := c.subjectText(m.StructuredSubject, at)
 		if !ok {
 			return nil, nil, nil, ""
@@ -766,6 +883,10 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 			derive, column = append(derive, rename), rename.Field
 		}
 		steps = append(steps, derive...)
+		if m.Operator != "" && m.Name != "" {
+			// 写明名称对应的算法，后面的条件与其他指标只引用名称。
+			text = "「" + column + "」（" + text + "）"
+		}
 		numeric := c.numericSubject(m.StructuredSubject)
 		target := structuredTarget{column: column, numeric: numeric, text: "「" + column + "」"}
 		if m.Operator == "" && m.Transform == "" && (m.Aggregation == engine.StructuredAggMax || m.Aggregation == engine.StructuredAggMin) {
@@ -835,77 +956,13 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 	}
 
 	steps = append(steps, c.baselines(st)...)
-	if rule.Scoring != nil {
-		scored, text := c.scoring(st, *rule.Scoring)
-		steps, parts = append(steps, scored...), append(parts, text)
-	}
-	for i, f := range rule.Filters {
-		at := fmt.Sprintf("/filters/%d", i)
-		pre, hit, match, text, ok := c.group(st, f.StructuredGroup, at)
-		if !ok {
-			continue
-		}
-		steps = append(steps, pre...)
-		if f.Action == engine.StructuredActionKeep {
-			keep := c.step("filter")
-			keep.Conditions, keep.Match = hit, match
-			steps = append(steps, keep)
-			parts = append(parts, "保留"+closeText(text, "的结果"))
-			continue
-		}
-		// 过滤：先标出命中的行，再留下没有命中的，最后去掉这一辅助列。
-		flag := frame.add("命中过滤条件")
-		mark := c.step("derive")
-		mark.Field, mark.Cases, mark.Default = flag, []mcpDeriveCase{{When: hit, Match: match, Value: 1}}, 0
-		drop := c.step("filter")
-		drop.Conditions, drop.Match = []mcpDatasetFilter{{Field: flag, Op: "eq", Value: 0}}, "all"
-		frame.fields = slices.DeleteFunc(frame.fields, func(name string) bool { return name == flag })
-		keep := c.step("select")
-		keep.Fields = slices.Clone(frame.fields)
-		steps = append(steps, mark, drop, keep)
-		parts = append(parts, "过滤掉"+closeText(text, "的结果"))
-	}
-	for i, tag := range rule.Tags {
-		at := fmt.Sprintf("/tags/%d", i)
-		step := c.step("derive")
-		var branches []string
-		for j, branch := range tag.Cases {
-			pre, hit, match, text, ok := c.group(st, branch.StructuredGroup, fmt.Sprintf("%s/cases/%d", at, j))
-			if !ok {
-				continue
-			}
-			steps = append(steps, pre...)
-			step.Cases = append(step.Cases, mcpDeriveCase{When: hit, Match: match, Value: branch.Value})
-			branches = append(branches, closeText(text, "时为「"+branch.Value+"」"))
-		}
-		if frame.has(tag.Label) {
-			c.fail(at+"/label", "标记列「%s」与已有字段或指标重名，请换一个名称", tag.Label)
-		}
-		step.Field, step.Default = frame.add(tag.Label), tag.Default
-		steps = append(steps, step)
-		note := "标记「" + tag.Label + "」：" + strings.Join(branches, "，")
-		if tag.Default != "" {
-			note += "，其余为「" + tag.Default + "」"
-		}
-		parts = append(parts, note)
-	}
-	if rule.HitsOnly && len(rule.Tags) > 0 {
-		// 命中任一列标记的分支即保留；取值与「其余」相同的分支不算命中。
-		only := c.step("filter")
-		only.Match = "any"
-		for _, tag := range rule.Tags {
-			var values []any
-			for _, branch := range tag.Cases {
-				if branch.Value != tag.Default && !slices.Contains(values, any(branch.Value)) {
-					values = append(values, branch.Value)
-				}
-			}
-			if len(values) > 0 {
-				only.Conditions = append(only.Conditions, mcpDatasetFilter{Field: tag.Label, Op: "in", Value: values})
-			}
-		}
-		if len(only.Conditions) > 0 {
-			steps, parts = append(steps, only), append(parts, "只列出命中的结果")
+	for _, part := range rule.ActiveParts() {
+		more, texts := c.part(st, part)
+		steps = append(steps, more...)
+		if text := strings.Join(texts, "；"); part.Name != "" && text != "" {
+			parts = append(parts, "「"+part.Name+"」规则："+text)
+		} else {
+			parts = append(parts, texts...)
 		}
 	}
 	// 括号的判断列只用于计算，不留在结果中。
@@ -939,22 +996,104 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		parts = append(parts, fmt.Sprintf("取前 %d 行", rule.Limit))
 	}
 	if len(steps) == 0 && len(c.issues) == 0 {
-		c.fail("/metrics", "规则没有产生任何加工步骤，请添加范围条件、指标或结果条件")
+		// 没有任何计算与判断时，结果就是数据集的明细，输出哪些字段由输出设置决定。
+		all := c.step("select")
+		all.Fields = slices.Clone(frame.fields)
+		steps, parts = append(steps, all), append(parts, "列出「"+c.ds.Name+"」的明细")
 	}
 	return steps, frame.fields, grain, strings.Join(parts, "；")
 }
 
+// part 把一条业务规则落成步骤，依次为评分、取舍与标记。各规则在同一份结果上接续执行。返回步骤与各项的文字表述。
+func (c *structuredCompiler) part(st *analysisState, part engine.PlacedPart) (steps []mcpProcessStep, parts []string) {
+	if part.Scoring != nil {
+		scored, text := c.scoring(st, *part.Scoring, part.Path)
+		steps, parts = append(steps, scored...), append(parts, text)
+		st.scores[engine.StructuredScorePrefix+part.ID] = st.scores[engine.StructuredScoreRef]
+	}
+	for i, f := range part.Filters {
+		at := fmt.Sprintf("%s/filters/%d", part.Path, i)
+		pre, hit, match, text, ok := c.group(st, f.StructuredGroup, at)
+		if !ok {
+			continue
+		}
+		steps = append(steps, pre...)
+		if f.Action == engine.StructuredActionKeep {
+			keep := c.step("filter")
+			keep.Conditions, keep.Match = hit, match
+			steps = append(steps, keep)
+			parts = append(parts, "保留"+closeText(text, "的结果"))
+			continue
+		}
+		// 过滤：先标出命中的行，再留下没有命中的，最后去掉这一辅助列。
+		flag := st.frame.add("命中过滤条件")
+		mark := c.step("derive")
+		mark.Field, mark.Cases, mark.Default = flag, []mcpDeriveCase{{When: hit, Match: match, Value: 1}}, 0
+		drop := c.step("filter")
+		drop.Conditions, drop.Match = []mcpDatasetFilter{{Field: flag, Op: "eq", Value: 0}}, "all"
+		st.frame.fields = slices.DeleteFunc(st.frame.fields, func(name string) bool { return name == flag })
+		keep := c.step("select")
+		keep.Fields = slices.Clone(st.frame.fields)
+		steps = append(steps, mark, drop, keep)
+		parts = append(parts, "过滤掉"+closeText(text, "的结果"))
+	}
+	for i, tag := range part.Tags {
+		at := fmt.Sprintf("%s/tags/%d", part.Path, i)
+		step := c.step("derive")
+		var branches []string
+		for j, branch := range tag.Cases {
+			pre, hit, match, text, ok := c.group(st, branch.StructuredGroup, fmt.Sprintf("%s/cases/%d", at, j))
+			if !ok {
+				continue
+			}
+			steps = append(steps, pre...)
+			step.Cases = append(step.Cases, mcpDeriveCase{When: hit, Match: match, Value: branch.Value})
+			branches = append(branches, closeText(text, "时为「"+branch.Value+"」"))
+		}
+		if st.frame.has(tag.Label) {
+			c.fail(at+"/label", "标记列「%s」与已有字段或指标重名，请换一个名称", tag.Label)
+		}
+		step.Field, step.Default = st.frame.add(tag.Label), tag.Default
+		steps = append(steps, step)
+		note := "标记「" + tag.Label + "」：" + strings.Join(branches, "，")
+		if tag.Default != "" {
+			note += "，其余为「" + tag.Default + "」"
+		}
+		parts = append(parts, note)
+	}
+	if part.HitsOnly && len(part.Tags) > 0 {
+		// 命中任一列标记的分支即保留；取值与「其余」相同的分支不算命中。
+		only := c.step("filter")
+		only.Match = "any"
+		for _, tag := range part.Tags {
+			var values []any
+			for _, branch := range tag.Cases {
+				if branch.Value != tag.Default && !slices.Contains(values, any(branch.Value)) {
+					values = append(values, branch.Value)
+				}
+			}
+			if len(values) > 0 {
+				only.Conditions = append(only.Conditions, mcpDatasetFilter{Field: tag.Label, Op: "in", Value: values})
+			}
+		}
+		if len(only.Conditions) > 0 {
+			steps, parts = append(steps, only), append(parts, "只列出命中的结果")
+		}
+	}
+	return steps, parts
+}
+
 // scoring 把评分落成步骤：每个评分项派生一列得分（满足条件得分值，否则 0），再加总为总分列。
-// 各项得分保留在结果中，便于核对总分的来历。返回步骤与文字，并登记总分供取舍、评级与排序引用。
-func (c *structuredCompiler) scoring(st *analysisState, s engine.StructuredScoring) (steps []mcpProcessStep, text string) {
+// 各项得分保留在结果中，便于核对总分的来历。返回步骤与文字，并登记总分供取舍、评级与排序引用。path 是所在业务规则的路径。
+func (c *structuredCompiler) scoring(st *analysisState, s engine.StructuredScoring, path string) (steps []mcpProcessStep, text string) {
 	number := func(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 	label := cmp.Or(s.Label, "总分")
 	if st.frame.has(label) {
-		c.fail("/scoring/label", "总分列「%s」与已有字段或指标重名，请换一个名称", label)
+		c.fail(path+"/scoring/label", "总分列「%s」与已有字段或指标重名，请换一个名称", label)
 	}
 	var terms, notes []string
 	for i, item := range s.Items {
-		pre, hit, match, words, ok := c.group(st, item.StructuredGroup, fmt.Sprintf("/scoring/items/%d", i))
+		pre, hit, match, words, ok := c.group(st, item.StructuredGroup, fmt.Sprintf("%s/scoring/items/%d", path, i))
 		if !ok {
 			continue
 		}
@@ -975,7 +1114,7 @@ func (c *structuredCompiler) scoring(st *analysisState, s engine.StructuredScori
 	}
 	total := c.step("derive")
 	total.Field, total.Expr = st.frame.add(label), strings.Join(terms, " + ")
-	st.score = structuredTarget{column: total.Field, numeric: true, text: "「" + total.Field + "」"}
+	st.scores[engine.StructuredScoreRef] = structuredTarget{column: total.Field, numeric: true, text: "「" + total.Field + "」"}
 	return append(steps, total), "评分「" + label + "」：" + strings.Join(notes, "，")
 }
 
@@ -998,12 +1137,15 @@ func (c *structuredCompiler) nameOperands(rule engine.StructuredRule) {
 		}
 	}
 	for _, m := range rule.Metrics {
-		o := operands(m.StructuredSubject)[0]
+		if m.Operator != "" {
+			continue
+		}
+		o := structuredOperand{m.Aggregation, m.FieldID, m.Where}
 		taken := false
 		for _, col := range c.byID {
 			taken = taken || col.Field == m.Name
 		}
-		if m.Name != "" && m.Operator == "" && m.Aggregation != engine.StructuredAggNone && uses[o.key()] == 1 && named[m.Name] == 1 && !taken {
+		if m.Name != "" && m.Aggregation != engine.StructuredAggNone && uses[o.key()] == 1 && named[m.Name] == 1 && !taken {
 			c.names[o.key()] = m.Name
 		}
 	}
@@ -1190,7 +1332,8 @@ func (s *Server) structuredRuleMapping(rq *request) (any, int, error) {
 	plan := compileStructuredRules(cfg.StructuredRules, datasets)
 	rules := make([]body, 0, len(cfg.StructuredRules))
 	for _, rule := range cfg.StructuredRules {
-		rules = append(rules, body{"ruleId": rule.RuleID, "ref": plan.Refs[rule.RuleID], "sentence": plan.Sentences[rule.RuleID]})
+		rules = append(rules, body{"ruleId": rule.RuleID, "ref": plan.Refs[rule.RuleID], "sentence": plan.Sentences[rule.RuleID],
+			"columns": append([]structuredColumn{}, plan.Columns[rule.RuleID]...)})
 	}
 	return body{"rules": rules, "flow": plan.flow(cfg, datasets), "issues": append([]engine.Issue{}, plan.Issues...)}, 200, nil
 }
@@ -1228,7 +1371,7 @@ func (p structuredPlan) flow(cfg engine.Config, datasets []structuredDataset) ch
 			continue
 		}
 		kind := engine.CardFilter
-		if n := rule.Normalized(); len(n.Metrics) > 0 || len(n.Tags) > 0 {
+		if n := rule.Normalized(); len(n.Metrics) > 0 || slices.ContainsFunc(n.ActiveParts(), func(p engine.PlacedPart) bool { return len(p.Tags) > 0 || p.Scoring != nil }) {
 			kind = engine.CardCalculation
 		}
 		flow.Rules = append(flow.Rules, chainFlowRule{Ref: ref, Title: "规则 " + strings.TrimPrefix(ref, "L"), Kind: kind, Instruction: p.Sentences[rule.RuleID]})

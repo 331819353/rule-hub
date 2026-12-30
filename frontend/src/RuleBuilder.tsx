@@ -1,5 +1,5 @@
 import { duration, useListMotion } from './Motion'
-import { Calculator, ChevronDown, ChevronUp, Copy, Gauge, Shapes, ShieldAlert, Tags, Workflow, X, type LucideIcon } from 'lucide-react'
+import { Calculator, Check, ChevronDown, ChevronUp, Copy, Database, Gauge, Plus, Shapes, ShieldAlert, Tags, Workflow, X, type LucideIcon } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, arrayValue, objectValue, textValue, type Field, type Issue, type JsonObject, type SourceTable } from './api'
 import { DatasetPicker, type DatasetChoice } from './DatasetPicker'
@@ -22,7 +22,9 @@ import { AddButton, Badge, Button, Empty, ErrorNotice, Guidance, HelpTip, Loadin
 /** 字段在规则中的角色：维度用于分组，指标用于聚合与数值比较，属性用于逐行判断。 */
 export type FieldRole = 'dimension' | 'metric' | 'attribute'
 /** 一条结构化规则，字段含义与服务端 engine.StructuredRule 一致。 */
-type Subject = { aggregation?: string; fieldId: string; where?: TermGroup; operator?: string; rightFieldId?: string; rightWhere?: TermGroup }
+type Subject = { aggregation?: string; fieldId: string; where?: TermGroup; operator?: string; rightFieldId?: string; rightWhere?: TermGroup
+  /** 运算的第二项是固定数值时填写，与 rightFieldId 二选一，例如 成本 × 10000。 */
+  rightValue?: unknown }
 /** 动态基准：与另一个指标或字段比较（ref），或与全部结果的平均、最大、最小值比较；within 限定在同一维度取值内统计，factor 是倍数。 */
 type Base = { type: string; ref?: string; within?: string; factor?: number }
 /** 规则关联的另一个数据集，以及两边的对应字段。它的字段以「rel:数据集:字段」引用。 */
@@ -49,8 +51,13 @@ type Tag = { label: string; cases: TagCase[]; default?: string }
 type ScoreItem = TermGroup & { name?: string; points: number }
 type Scoring = { label?: string; base?: number; items: ScoreItem[] }
 type SortItem = { ref: string; direction?: string }
+/** 数据集上的一条业务规则：按模板填写评分、取舍与标记，与同一数据集的其他规则写入同一份结果。 */
+type Part = { partId: string; name?: string; disabled?: boolean; template?: Template; filters?: ResultFilter[]; tags?: Tag[]; hitsOnly?: boolean; scoring?: Scoring }
+/** 一个数据集的规则配置，产出一份结果：对象、指标、排序与输出由各条业务规则（parts）共用，规则从上到下依次执行。 */
 export type StructuredRule = {
   ruleId: string
+  /** 结果字段的先后与取舍；为空时全部输出，没有列出的字段排在最后并照常输出。 */
+  outputs?: { ref: string; hidden?: boolean }[]
   enabled: boolean
   datasetId: string
   related?: Related[]
@@ -58,6 +65,7 @@ export type StructuredRule = {
   kind?: 'analysis' | 'trend'
   /** 作者选择的业务规则模板；为空时按内容推断。 */
   template?: Template
+  parts?: Part[]
   name?: string
   scope?: TermGroup
   dimensions?: string[]
@@ -76,7 +84,9 @@ export type StructuredRule = {
   action?: { type: string; label?: string }
 }
 /** 服务端返回的映射结果：各规则的文字与链路编号、流程说明，以及无法映射的规则与原因。 */
-type RuleMapping = { rules: { ruleId: string; ref?: string; sentence?: string }[]; flow: ChainFlow; issues: Issue[] }
+/** 结果的一个字段：ref 是字段标识、「metric:指标标识」或「column:列名」；hidden 表示不输出。 */
+type OutputColumn = { ref: string; name: string; hidden?: boolean }
+type RuleMapping = { rules: { ruleId: string; ref?: string; sentence?: string; columns?: OutputColumn[] }[]; flow: ChainFlow; issues: Issue[] }
 
 /** 规则可用的字段：本数据集的字段，以及关联数据集的字段（group 为其数据集名称，fieldId 为完整引用）。 */
 type RuleField = Field & { group?: string; plainName?: string }
@@ -90,6 +100,8 @@ const transforms: [string, string][] = [['', '原值'], ['share', '占全部的�
 const transformHints: Record<string, string> = { share: '每个对象占合计的百分比', rank: '从高到低的名次', cumulative: '从首期累加到当期', mom: '与上一期相比', yoy: '与去年同期相比' }
 const periodTransforms = new Set(['cumulative', 'mom', 'yoy'])
 const metricPrefix = 'metric:'
+/** 运算第二项下拉框中代表「固定数值」的选项值，不写入配置。 */
+const constantOption = 'constant:'
 const arithmetic: [string, string][] = [['', '＋ 运算'], ['/', '÷ 除以'], ['-', '− 减去'], ['+', '＋ 加上'], ['*', '× 乘以']]
 const actions: [string, string][] = [['keep', '保留'], ['drop', '过滤'], ['tag', '标记为']]
 /** 条件分组：数值比较、文字与空值、排名、趋势。趋势只适用于聚合后的数值。 */
@@ -225,11 +237,14 @@ function useFieldValues(load: ((fieldId: string, signal: AbortSignal) => Promise
 }
 
 /** 按角色分组列出字段选项；roles 给出可选的角色及先后，其余角色的字段不列出。 */
-function FieldOptions({ fields, role, roles, placeholder }: { fields: RuleField[]; role: (field: Field) => FieldRole; roles: FieldRole[]; placeholder: string }) {
+function FieldOptions({ fields, role, roles, placeholder, children }: { fields: RuleField[]; role: (field: Field) => FieldRole; roles: FieldRole[]; placeholder: string
+  /** 字段之外的选项，排在字段之前，例如固定数值与已有的指标。 */
+  children?: ReactNode }) {
   // 关联数据集的字段按数据集单独分组，排在本数据集之后。
   const groups = [...new Set(fields.map(field => field.group).filter(Boolean))] as string[]
   return <>
     <option value="">{placeholder}</option>
+    {children}
     {roles.map(item => {
       const list = fields.filter(field => !field.group && role(field) === item)
       return list.length > 0 && <optgroup key={item} label={roleLabels[item]}>
@@ -248,7 +263,7 @@ function FieldOptions({ fields, role, roles, placeholder }: { fields: RuleField[
 /** 新的规则或指标标识。 */
 const newId = (prefix: string) => prefix + crypto.randomUUID().slice(0, 12)
 
-/** 新规则的初始内容：按第一个维度统计第一个指标的合计，立即可用；其余子句由作者按需添加。尚未选择数据集时只有一条空规则。 */
+/** 新加入的数据集的初始内容：按第一个维度统计第一个指标的合计，立即可用；业务规则与其余子句由作者按需添加。 */
 function newRule(datasetId: string, fields: Field[], role: (field: Field) => FieldRole): StructuredRule {
   const rule: StructuredRule = { ruleId: newId('rule_'), enabled: true, datasetId, kind: 'analysis' }
   const metric = fields.find(field => role(field) === 'metric')
@@ -262,6 +277,11 @@ function newRule(datasetId: string, fields: Field[], role: (field: Field) => Fie
  * 与服务端 StructuredRule.Normalized 一致；整理只在编辑时发生，未改动的规则保持原样保存。
  */
 function normalized(rule: StructuredRule): StructuredRule {
+  return withParts(classified(rule))
+}
+
+/** 早期没有类型的单句规则改写成等价的分析规则或趋势规则。 */
+function classified(rule: StructuredRule): StructuredRule {
   if (rule.kind) return rule
   const { subject, condition, action, ...rest } = rule
   if (!subject?.fieldId) return { ...rest, kind: 'analysis' }
@@ -275,17 +295,46 @@ function normalized(rule: StructuredRule): StructuredRule {
   }
 }
 
+/** 直接写在数据集上的判断内容（一个数据集只能配一条规则时的写法）归为第一条业务规则，按总分排序的引用随之更新。 */
+function withParts(rule: StructuredRule): StructuredRule {
+  if (rule.kind === 'trend' || blank(rule)) return rule
+  const { template, filters, tags, hitsOnly, scoring, ...rest } = rule
+  const partId = 'r1'
+  return { ...rest, parts: [{ partId, template, filters, tags, hitsOnly, scoring }, ...rule.parts ?? []],
+    sort: rest.sort?.map(item => item.ref === scoreRef ? { ...item, ref: scorePrefix + partId } : item) }
+}
+
 /** 规则是否先分组汇总：选了维度，或有指标选择了聚合方式。 */
 function grouped(rule: StructuredRule) {
   return !!rule.dimensions?.length || !!rule.metrics?.some(metric => metric.aggregation)
 }
 
-/** 指标在页面上的名称：作者起的名称，否则按内容拼出，如「amount合计 ÷ quantity合计 的占比」。 */
-function metricLabel(metric: Metric, byId: Map<string, Field>) {
+/** 指标运算引用的其他指标标识；引用的是字段时为空。 */
+function metricRef(ref?: string) {
+  return ref?.startsWith(metricPrefix) ? ref.slice(metricPrefix.length) : ''
+}
+
+/** 指标 id 是否直接或间接引用了 target；用来排除会造成循环引用的选项。 */
+function dependsOn(metrics: Metric[], id: string, target: string, seen: string[] = []): boolean {
+  if (id === target) return true
+  if (seen.includes(id)) return false
+  const metric = metrics.find(item => item.metricId === id)
+  return !!metric && [metric.fieldId, metric.rightFieldId].map(metricRef).filter(Boolean).some(next => dependsOn(metrics, next, target, [...seen, id]))
+}
+
+/**
+ * 指标在页面上的名称：作者起的名称，否则按内容拼出，如「amount合计 ÷ quantity合计 的占比」「cost合计 ÷ 10000」。
+ * metrics 是同一条规则的全部指标，用来写出被引用指标的名称；depth 防止循环引用时无限展开。
+ */
+function metricLabel(metric: Metric, byId: Map<string, Field>, metrics: Metric[], depth = 0): string {
   if (metric.name) return metric.name
-  const part = (id?: string, where?: TermGroup) => (byId.has(id ?? '') ? fieldName(byId.get(id!)!) : '？') + (aggregations.find(([value]) => value === (metric.aggregation ?? ''))?.[1].replace('逐行（不汇总）', '') ?? '')
+  const reference = (id: string) => {
+    const target = metrics.find(item => item.metricId === id)
+    return !target || depth > 3 ? '？' : target.name || !target.operator ? metricLabel(target, byId, metrics, depth + 1) : `（${metricLabel(target, byId, metrics, depth + 1)}）`
+  }
+  const part = (id?: string, where?: TermGroup) => metricRef(id) ? reference(metricRef(id)) : (byId.has(id ?? '') ? fieldName(byId.get(id!)!) : '？') + (aggregations.find(([value]) => value === (metric.aggregation ?? ''))?.[1].replace('逐行（不汇总）', '') ?? '')
     + (where ? `（${where.conditions.length === 1 && ['eq', 'in'].includes(where.conditions[0].operator) && valueText(where.conditions[0].value) || '按条件'}）` : '')
-  const base = metric.operator ? `${part(metric.fieldId, metric.where)} ${({ '/': '÷', '-': '−', '+': '＋', '*': '×' } as Record<string, string>)[metric.operator]} ${part(metric.rightFieldId, metric.rightWhere)}` : part(metric.fieldId, metric.where)
+  const base = metric.operator ? `${part(metric.fieldId, metric.where)} ${({ '/': '÷', '-': '−', '+': '＋', '*': '×' } as Record<string, string>)[metric.operator]} ${metric.rightValue !== undefined ? valueText(metric.rightValue) || '？' : part(metric.rightFieldId, metric.rightWhere)}` : part(metric.fieldId, metric.where)
   return metric.transform ? base + (metric.transform === 'share' ? ' ' : ' 的') + transforms.find(([value]) => value === metric.transform)?.[1] : base
 }
 
@@ -294,10 +343,10 @@ function valueText(value: unknown) {
   return Array.isArray(value) ? value.map(textValue).join('、') : value == null ? '' : String(value)
 }
 
-/** 把填写的文字存成比较值：对象是数值时存为数值，否则存为文字；尚未填完的数值（如「-」「1.」）先按文字保留。 */
+/** 把填写的文字存成数值或文字：对象是数值时存为数值，否则存为文字；尚未填完的数值（如「-」「1.」「0.0」）先按文字保留，否则无法继续输入 0.05。 */
 function storedValue(text: string, numeric: boolean): unknown {
   const trimmed = text.trim()
-  return numeric && trimmed !== '' && /^-?\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : text
+  return numeric && /^-?\d+(\.\d+)?$/.test(trimmed) && String(Number(trimmed)) === trimmed ? Number(trimmed) : text
 }
 
 /**
@@ -455,7 +504,7 @@ function refOptions(rule: StructuredRule, fields: Field[], role: (field: Field) 
   if (context === 'scope') return fields.map(fieldOption)
   const metrics = (rule.metrics ?? []).map((metric): RefOption => {
     const numeric = !!metric.operator || !!metric.transform || ['sum', 'avg', 'count', 'count_distinct'].includes(metric.aggregation ?? '') || numericTypes.has(byId.get(metric.fieldId)?.type ?? '')
-    return { ref: metricPrefix + metric.metricId, label: metricLabel(metric, byId), numeric, ordered: true, tone: 'metric', metric: true }
+    return { ref: metricPrefix + metric.metricId, label: metricLabel(metric, byId, rule.metrics ?? []), numeric, ordered: true, tone: 'metric', metric: true }
   })
   const available = grouped(rule) ? fields.filter(field => rule.dimensions?.includes(field.fieldId)) : fields
   // 总分只能与固定数值比较，不提供平均值等基准。
@@ -764,10 +813,42 @@ const templates: { value: Template; label: string; icon: LucideIcon; summary: st
   { value: 'expression', label: '条件表达式', icon: Workflow, summary: '自由组合多个条件，或判断连续增长', example: '金额大于 1000 且状态为已退货时过滤' },
 ]
 const scoreRef = 'score:total'
+/** 引用其他规则总分的前缀，后接业务规则的标识。 */
+const scorePrefix = 'score:'
 
 /** 规则是否没有任何判断内容（刚选了模板、还没有选数据集）。 */
 function blank(rule: StructuredRule) {
   return !rule.filters?.length && !rule.tags?.length && !rule.scoring && rule.kind !== 'trend'
+}
+
+/** 把一条业务规则与所在数据集的配置合在一起，供按模板显示与改写判断内容的函数使用。 */
+function partView(rule: StructuredRule, part: Part): StructuredRule {
+  const { filters, tags, hitsOnly, scoring, template } = part
+  return { ...rule, kind: 'analysis', parts: undefined, filters, tags, hitsOnly, scoring, template }
+}
+
+/** 从合并的内容中取回一条业务规则。 */
+function partOf(part: Part, view: StructuredRule): Part {
+  const { filters, tags, hitsOnly, scoring, template } = view
+  return { ...part, filters, tags, hitsOnly, scoring, template }
+}
+
+/** 同一份结果中的列不能重名：新规则的默认列名与其他规则相同时加上序号，如「标签1」「风险等级2」。 */
+function distinctColumns(part: Part, others: Part[]): Part {
+  const used = new Set(others.flatMap(item => [...(item.tags ?? []).map(tag => tag.label), ...(item.scoring ? [item.scoring.label || '总分'] : [])]))
+  const unique = (label: string) => {
+    const base = label.replace(/\d+$/, '')
+    let name = label
+    for (let number = 2; used.has(name); number++) name = base + number
+    used.add(name)
+    return name
+  }
+  return { ...part, scoring: part.scoring && { ...part.scoring, label: unique(part.scoring.label || '总分') }, tags: part.tags?.map(tag => ({ ...tag, label: unique(tag.label) })) }
+}
+
+/** 已启用的评分规则的总分，供排在后面的规则与排序引用。 */
+function scoreOptions(parts: Part[]): RefOption[] {
+  return parts.filter(part => part.scoring && !part.disabled).map(part => ({ ref: scorePrefix + part.partId, label: part.scoring!.label || '总分', numeric: true, ordered: true, tone: 'metric', metric: true, fixed: true }))
 }
 
 /** 规则的内容能否由某个模板的表单完整呈现；不能时改用能呈现的模板，避免有内容生效却看不见。 */
@@ -827,11 +908,12 @@ function withTemplate(rule: StructuredRule, template: Template, fields: RuleFiel
 /** 汇总方式改变后，原来引用的字段或指标可能已不在结果中：这些条件换成一条待填写的，失效的排序去掉。 */
 function repaired(rule: StructuredRule, fields: RuleField[], role: (field: Field) => FieldRole): StructuredRule {
   const options = refOptions(rule, fields, role, 'result')
-  const known = (ref?: string) => !ref || options.some(option => option.ref === ref)
+  const known = (ref?: string) => !ref || ref.startsWith(scorePrefix) || options.some(option => option.ref === ref)
   const fix = <T extends TermGroup>(group: T): T => ({ ...group, conditions: group.conditions.map(term => term.group ? { ...term, group: fix(term.group) } : known(term.ref) && known(term.base?.ref) ? term : newTerm(options)) })
   return {
-    ...rule, filters: rule.filters?.map(fix), tags: rule.tags?.map(tag => ({ ...tag, cases: tag.cases.map(fix) })),
-    scoring: rule.scoring && { ...rule.scoring, items: rule.scoring.items.map(fix) }, sort: rule.sort?.filter(item => known(item.ref)),
+    ...rule, sort: rule.sort?.filter(item => known(item.ref)),
+    parts: rule.parts?.map(part => ({ ...part, filters: part.filters?.map(fix), tags: part.tags?.map(tag => ({ ...tag, cases: tag.cases.map(fix) })),
+      scoring: part.scoring && { ...part.scoring, items: part.scoring.items.map(fix) } })),
   }
 }
 
@@ -990,25 +1072,82 @@ function TemplateBody({ template, rule, options, readOnly, set, loadValues, with
   </>
 }
 
+/**
+ * 结果的输出字段：点选决定是否输出，拖动或按左右方向键调整先后。columns 是平台映射出的全部结果字段；
+ * 刚改动而映射还没有更新时，先按规则中的设置显示，避免点选后状态来回跳动。
+ */
+function OutputFields({ rule, columns, role, readOnly, change }: {
+  rule: StructuredRule; columns: OutputColumn[]; role: (ref: string) => FieldRole | undefined; readOnly: boolean; change: (outputs: StructuredRule['outputs']) => void
+}) {
+  const [dragged, setDragged] = useState<string>()
+  const settings = rule.outputs ?? []
+  const position = (ref: string) => { const at = settings.findIndex(item => item.ref === ref); return at < 0 ? settings.length : at }
+  const list = columns.map(column => ({ ...column, hidden: !!settings.find(item => item.ref === column.ref)?.hidden })).sort((a, b) => position(a.ref) - position(b.ref))
+  if (!list.length) return <span className="rule-word">上面的内容填写完整后，在这里点选要输出的字段</span>
+  const save = (next: OutputColumn[]) => change(next.map(({ ref, hidden }) => ({ ref, ...(hidden ? { hidden } : {}) })))
+  /** 把一个字段移到另一个位置，其余依次顺移。 */
+  const move = (ref: string, to: number) => {
+    const from = list.findIndex(item => item.ref === ref)
+    if (from < 0 || to < 0 || to >= list.length || from === to) return
+    const next = [...list]
+    next.splice(to, 0, ...next.splice(from, 1))
+    save(next)
+  }
+  const shown = list.filter(item => !item.hidden).length
+  return <div className="rule-outputs">
+    <div className="rule-outputs-head">
+      <span className="rule-word">已选 {shown} / {list.length} 个字段</span>
+      {!readOnly && <>
+        <button type="button" className="rule-add-inline" disabled={shown === list.length} onClick={() => save(list.map(item => ({ ...item, hidden: false })))}>全选</button>
+        <button type="button" className="rule-add-inline" disabled={!shown} onClick={() => save(list.map(item => ({ ...item, hidden: true })))}>全不选</button>
+        {settings.length > 0 && <button type="button" className="rule-add-inline" onClick={() => change(undefined)}>恢复默认</button>}
+      </>}
+    </div>
+    <div className="rule-outputs-list" role="group" aria-label="输出字段">{list.map((item, index) => <button key={item.ref} type="button" className="rule-token rule-output"
+      data-tone={item.hidden ? undefined : role(item.ref)} aria-pressed={!item.hidden} disabled={readOnly} draggable={!readOnly} data-dragged={dragged === item.ref || undefined}
+      title={item.name + (readOnly ? '' : '：点击选择或取消，拖动调整先后')}
+      onClick={() => save(list.map(entry => entry.ref === item.ref ? { ...entry, hidden: !entry.hidden } : entry))}
+      onKeyDown={event => {
+        const step = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0
+        if (step) { event.preventDefault(); move(item.ref, index + step) }
+      }}
+      onDragStart={event => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', item.name); setDragged(item.ref) }}
+      onDragEnd={() => setDragged(undefined)}
+      onDragOver={event => dragged && event.preventDefault()}
+      onDrop={event => { event.preventDefault(); if (dragged) move(dragged, index); setDragged(undefined) }}>
+      {item.hidden ? <Plus size={13} aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}<span>{item.name}</span>
+    </button>)}</div>
+  </div>
+}
+
 /** 表单的一段：编号与标题在左，内容在右。 */
 function FormStep({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
   return <section className="rule-step"><h4 title={hint}>{title}</h4><div className="rule-step-body">{children}</div></section>
 }
 
 /**
- * 一条规则的表单，自上而下是业务人员的思考顺序：用什么数据、判断谁、看哪些指标、怎么判断。
+ * 一个数据集的表单，自上而下是业务人员的思考顺序：判断谁、看哪些指标、有哪些规则、输出什么。
+ * 对象、指标与输出只配置一次，由其中的各条业务规则共用。
  * 指标平时只显示名称，点开才编辑；关联、范围、期间与排序不是每条规则都要，收在「更多设置」中并注明已设了哪些。
  */
-function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, choices, chooseRelated }: {
-  template: Template; rule: StructuredRule; fields: RuleField[]; role: (field: Field) => FieldRole; readOnly: boolean; change: (rule: StructuredRule) => void
+function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, chooseRelated, columns, issues }: {
+  rule: StructuredRule; fields: RuleField[]; role: (field: Field) => FieldRole; readOnly: boolean; change: (rule: StructuredRule) => void
   loadValues?: LoadValues; choices: DatasetChoice[]; chooseRelated: (index: number, value: string) => void
+  /** 平台映射出的结果字段，供选择输出哪些。 */
+  columns: OutputColumn[]
+  /** 某条业务规则待修正的问题。 */
+  issues: (index: number) => Issue[]
 }) {
   const [editing, setEditing] = useState<string>()
+  // 正在为数据集挑选新规则的类型。
+  const [picking, setPicking] = useState(false)
+  const parts = rule.parts ?? []
   const byId = new Map(fields.map(field => [field.fieldId, field]))
   const dimensions = rule.dimensions ?? []
   const metrics = rule.metrics ?? []
   const sort = rule.sort ?? []
-  const isNumeric = (id?: string) => numericTypes.has(byId.get(id ?? '')?.type ?? '')
+  // 引用的其他指标按数值处理；它不是数值时由服务端说明原因。
+  const isNumeric = (id?: string) => !!metricRef(id) || numericTypes.has(byId.get(id ?? '')?.type ?? '')
   /**
    * 写回规则，并让各子句保持一致，作者不必逐项调整：分组统计时每个指标都要有聚合方式（数值默认合计，其余默认计数）；
    * 期间不再是维度时取消期间，以及依赖期间的累计、环比与同比。
@@ -1028,7 +1167,9 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
       })),
     })
   }
-  const resultOptions = refOptions(rule, fields, role, 'result')
+  const valueOptions = refOptions(rule, fields, role, 'result')
+  // 排序可以使用各条评分规则的总分。
+  const resultOptions = [...valueOptions, ...scoreOptions(parts)]
   const isGrouped = grouped(rule)
   const setMetric = (index: number, patch: Partial<Metric>) => set({ metrics: metrics.map((metric, position) => {
     if (position !== index) return metric
@@ -1040,7 +1181,7 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
     if (!isNumeric(next.fieldId)) {
       if (next.aggregation === 'sum' || next.aggregation === 'avg') next.aggregation = isGrouped ? 'count' : ''
       // 计数的结果是数值，可以继续运算，例如 已完成订单数 ÷ 订单数。
-      if (next.aggregation !== 'count' && next.aggregation !== 'count_distinct') next.operator = next.rightFieldId = next.rightWhere = undefined
+      if (next.aggregation !== 'count' && next.aggregation !== 'count_distinct') next.operator = next.rightFieldId = next.rightWhere = next.rightValue = undefined
     }
     return next
   }) })
@@ -1057,32 +1198,57 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
   /** 指标的名称：普通指标放在最后，计算指标放在等号左侧。 */
   const metricName = (metric: Metric, index: number) => <TokenInput label="指标名称（可选）" width={metric.operator ? 8 : 4} placeholder={metric.operator ? '名称，如 利润' : '命名'}
     value={metric.name ?? ''} disabled={readOnly} onChange={name => setMetric(index, { name: name || undefined })} />
-  /** 一个指标的算法：聚合、字段、统计条件、运算与变换。两个指标运算时写成公式，如 利润 = 合计 收入 − 合计 成本。 */
-  const metricEditor = (metric: Metric, index: number) => <>
+  /** 一个指标的算法：聚合、字段、统计条件、运算与变换。运算时写成公式，如 利润 = 合计 收入 − 合计 成本，或 成本 = 合计 成本（万元） × 10000。
+   *  两侧除字段外还可以选已有的指标，第二项还可以是固定数值。聚合方式只对字段有意义，写在第一个字段之前。 */
+  const metricEditor = (metric: Metric, index: number) => {
+    const counted = metric.aggregation === 'count' || metric.aggregation === 'count_distinct'
+    // 只列出不会造成循环引用的指标。
+    const reusable = metrics.filter(item => !dependsOn(metrics, item.metricId, metric.metricId))
+    /** 可引用的指标选项；current 已失效时单独标出。 */
+    const metricOptions = (current?: string) => <>
+      {metricRef(current) && !reusable.some(item => item.metricId === metricRef(current)) && <option value={current}>已移除的指标</option>}
+      {reusable.length > 0 && <optgroup label="已有的指标">
+        {reusable.map(item => <option key={item.metricId} value={metricPrefix + item.metricId}>{metricLabel(item, byId, metrics)}</option>)}
+      </optgroup>}
+    </>
+    const missing = (ref?: string) => !!ref && (metricRef(ref) ? !reusable.some(item => item.metricId === metricRef(ref)) : !byId.has(ref))
+    const aggregationToken = <Token label="聚合方式" tone="operator" value={metric.aggregation ?? ''} disabled={readOnly} onChange={aggregation => setMetric(index, { aggregation })}>
+      {/* 选了维度后必须汇总；文字字段只能计数或取最大最小。 */}
+      {aggregations.filter(([value]) => (value || !dimensions.length) && (isNumeric(metric.fieldId) || value !== 'sum' && value !== 'avg'))
+        .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+    </Token>
+    const constant = metric.rightValue !== undefined
+    const rightField = !!metric.operator && !constant && !metricRef(metric.rightFieldId)
+    return <>
         {metric.operator && <>{metricName(metric, index)}<span className="rule-word">=</span></>}
-        <Token label="聚合方式" tone="operator" value={metric.aggregation ?? ''} disabled={readOnly} onChange={aggregation => setMetric(index, { aggregation })}>
-          {/* 选了维度后必须汇总；文字字段只能计数或取最大最小。 */}
-          {aggregations.filter(([value]) => (value || !dimensions.length) && (isNumeric(metric.fieldId) || value !== 'sum' && value !== 'avg'))
-            .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        {!metricRef(metric.fieldId) && aggregationToken}
+        <Token label="指标的字段" tone={metricRef(metric.fieldId) ? 'metric' : byId.has(metric.fieldId) ? role(byId.get(metric.fieldId)!) : undefined} value={metric.fieldId} disabled={readOnly}
+          invalid={missing(metric.fieldId)} onChange={fieldId => setMetric(index, { fieldId })}>
+          <FieldOptions fields={fields} role={role} roles={['metric', 'attribute', 'dimension']} placeholder="选择字段">{metric.operator && metricOptions(metric.fieldId)}</FieldOptions>
+          {!metricRef(metric.fieldId) && missing(metric.fieldId) && <option value={metric.fieldId}>已移除的字段</option>}
         </Token>
-        <Token label="指标的字段" tone={byId.has(metric.fieldId) ? role(byId.get(metric.fieldId)!) : undefined} value={metric.fieldId} disabled={readOnly}
-          invalid={!!metric.fieldId && !byId.has(metric.fieldId)} onChange={fieldId => setMetric(index, { fieldId })}>
-          <FieldOptions fields={fields} role={role} roles={['metric', 'attribute', 'dimension']} placeholder="选择字段" />
-          {metric.fieldId && !byId.has(metric.fieldId) && <option value={metric.fieldId}>已移除的字段</option>}
-        </Token>
-        {isGrouped && metric.fieldId && <OperandWhere fieldId={metric.fieldId} where={metric.where} fields={fields} role={role} readOnly={readOnly} loadValues={loadValues}
+        {isGrouped && metric.fieldId && !metricRef(metric.fieldId) && <OperandWhere fieldId={metric.fieldId} where={metric.where} fields={fields} role={role} readOnly={readOnly} loadValues={loadValues}
           name="第一个字段" change={where => setMetric(index, { where })} />}
-        {(isNumeric(metric.fieldId) || metric.operator || metric.aggregation === 'count' || metric.aggregation === 'count_distinct') && <Token label="两个字段的运算" tone="operator" value={metric.operator ?? ''} disabled={readOnly}
-          onChange={operator => setMetric(index, operator ? { operator, rightFieldId: metric.rightFieldId ?? (metric.where ? metric.fieldId : undefined) } : { operator: undefined, rightFieldId: undefined })}>
-          {/* 左侧带统计条件时多半是求占比，右侧先给出同一个字段。 */}
-          {arithmetic.map(([value, label]) => <option key={value} value={value}>{value || !metric.operator ? label : '取消运算'}</option>)}
+        {(isNumeric(metric.fieldId) || metric.operator || counted) && <Token label="运算" tone="operator" value={metric.operator ?? ''} disabled={readOnly}
+          onChange={operator => setMetric(index, operator ? { operator, rightFieldId: constant ? undefined : metric.rightFieldId ?? (metric.where ? metric.fieldId : undefined) }
+            : { operator: undefined, rightFieldId: undefined, rightValue: undefined })}>
+          {/* 左侧带统计条件时多半是求占比，右侧先给出同一个字段。引用已有的指标时必须有运算，不能取消。 */}
+          {arithmetic.filter(([value]) => value || !metricRef(metric.fieldId)).map(([value, label]) => <option key={value} value={value}>{value || !metric.operator ? label : '取消运算'}</option>)}
         </Token>}
-        {/* 两侧使用同一种聚合方式，在第二个指标前写明。 */}
-        {metric.operator && metric.aggregation && <span className="rule-word">{aggregations.find(([value]) => value === metric.aggregation)?.[1]}</span>}
-        {metric.operator && <Token label="第二个字段" tone="metric" value={metric.rightFieldId ?? ''} disabled={readOnly} onChange={rightFieldId => setMetric(index, { rightFieldId })}>
-          <FieldOptions fields={fields} role={role} roles={metric.aggregation === 'count' || metric.aggregation === 'count_distinct' ? ['metric', 'attribute', 'dimension'] : ['metric']} placeholder="选择指标" />
+        {/* 两侧字段使用同一种聚合方式，在第二个字段前写明；第一项是已有的指标时在这里选择。 */}
+        {rightField && (metricRef(metric.fieldId) ? aggregationToken
+          : metric.aggregation && <span className="rule-word">{aggregations.find(([value]) => value === metric.aggregation)?.[1]}</span>)}
+        {metric.operator && <Token label="运算的第二项" tone={constant ? 'operator' : 'metric'} value={constant ? constantOption : metric.rightFieldId ?? ''} disabled={readOnly} invalid={missing(metric.rightFieldId)}
+          onChange={value => setMetric(index, value === constantOption ? { rightFieldId: undefined, rightWhere: undefined, rightValue: '' } : { rightFieldId: value, rightValue: undefined })}>
+          <FieldOptions fields={fields} role={role} roles={counted ? ['metric', 'attribute', 'dimension'] : ['metric']} placeholder="选择字段或数值">
+            <option value={constantOption} data-hint="直接填写数字，如 10000">固定数值</option>
+            {metricOptions(metric.rightFieldId)}
+          </FieldOptions>
+          {!metricRef(metric.rightFieldId) && missing(metric.rightFieldId) && <option value={metric.rightFieldId}>已移除的字段</option>}
         </Token>}
-        {isGrouped && metric.operator && metric.rightFieldId && <OperandWhere fieldId={metric.rightFieldId} where={metric.rightWhere} fields={fields} role={role} readOnly={readOnly}
+        {metric.operator && constant && <TokenInput label="固定数值" numeric width={6} placeholder="如 10000" value={valueText(metric.rightValue)} disabled={readOnly}
+          onChange={text => setMetric(index, { rightValue: storedValue(text, true) })} />}
+        {isGrouped && rightField && metric.rightFieldId && <OperandWhere fieldId={metric.rightFieldId} where={metric.rightWhere} fields={fields} role={role} readOnly={readOnly}
           loadValues={loadValues} name="第二个字段" change={rightWhere => setMetric(index, { rightWhere })} />}
         <Token label="再求" tone="operator" value={metric.transform ?? ''} disabled={readOnly} onChange={transform => setMetric(index, { transform: transform || undefined })}>
           {/* 累计、环比与同比要先在「更多设置」中指定期间，未指定时不可选。 */}
@@ -1090,7 +1256,8 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
             data-hint={periodTransforms.has(value) && !rule.periodFieldId ? '需先在「更多设置」中指定期间' : transformHints[value]}>{label}</option>)}
         </Token>
         {!metric.operator && metricName(metric, index)}
-  </>
+    </>
+  }
   const own = fields.filter(field => !field.group)
   const trend = rule.kind === 'trend'
   /** 汇总后判断与逐行判断之间切换；条件引用的对象随之更新。 */
@@ -1152,23 +1319,35 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
       </div>}
     </div>
   </details>
-  /** 条件表达式的两种写法：条件组合，或按期间判断连续增长、下降。 */
-  const mode = template === 'expression' && <Segmented label="判断方式" active={trend ? 'trend' : 'combine'} className="rule-role-switch rule-mode">
-    <button type="button" aria-pressed={!trend} disabled={readOnly} onClick={() => trend && change(withTemplate(rule, 'expression', fields, role))}>条件组合</button>
-    <button type="button" aria-pressed={trend} disabled={readOnly} onClick={() => {
+  // 输出放在最后：前面各段决定结果有哪些字段，这里只决定交付哪些、按什么先后。
+  const output = <FormStep title="输出" hint="结果包含哪些字段、按什么先后；不输出的字段仍可用于判断与排序">
+    <OutputFields rule={rule} columns={columns} readOnly={readOnly} change={outputs => change({ ...rule, outputs })}
+      role={ref => metricRef(ref) ? 'metric' : dimensions.includes(ref) ? 'dimension' : byId.has(ref) ? role(byId.get(ref)!) : undefined} />
+  </FormStep>
+  const setPart = (index: number, next: Part) => set({ parts: parts.map((item, position) => position === index ? next : item) })
+  const addPart = (template: Template) => {
+    const part: Part = { partId: newId('r_') }
+    set({ parts: [...parts, distinctColumns(partOf(part, withTemplate(partView(rule, part), template, fields, role)), parts)] })
+    setPicking(false)
+  }
+  /** 条件表达式的两种写法：条件组合，或按期间判断连续增长、下降。后者按期间另行汇总，结果的行与列都不同，因此单独使用一个数据集。 */
+  const mode = <Segmented label="判断方式" active={trend ? 'trend' : 'combine'} className="rule-role-switch rule-mode">
+    <button type="button" aria-pressed={!trend} disabled={readOnly} onClick={() => trend && change(normalized(withTemplate(rule, 'expression', fields, role)))}>条件组合</button>
+    <button type="button" aria-pressed={trend} disabled={readOnly || parts.length > 1} title={parts.length > 1 ? '连续增长或下降的结果与其他规则不同，需要再添加一次数据集单独配置' : undefined} onClick={() => {
       if (trend) return
       // 趋势判断只用本数据集：关联数据集与引用它的范围条件不沿用。
       const period = own.find(field => (field.type === 'date' || field.type === 'timestamp') && field.fieldId !== rule.periodFieldId)
       const local = !leaves(rule.scope).some(term => relatedId(term.ref) || relatedId(term.base?.ref))
-      change({ ruleId: rule.ruleId, enabled: rule.enabled, datasetId: rule.datasetId, template, kind: 'trend', scope: local ? rule.scope : undefined,
+      change({ ruleId: rule.ruleId, enabled: rule.enabled, datasetId: rule.datasetId, template: 'expression', kind: 'trend', scope: local ? rule.scope : undefined,
         dimensions: dimensions.filter(id => !relatedId(id) && id !== period?.fieldId && id !== rule.periodFieldId),
         subject: { aggregation: 'sum', fieldId: own.find(field => role(field) === 'metric')?.fieldId ?? '' },
         condition: { operator: 'rising', periodFieldId: period?.fieldId ?? rule.periodFieldId }, action: { type: 'keep' } })
     }}>连续增长或下降</button>
   </Segmented>
   if (trend) return <>
-    <FormStep title="判断">{mode}<TrendSentence rule={rule} fields={own} role={role} readOnly={readOnly} change={change} loadValues={loadValues} /></FormStep>
+    <FormStep title="规则">{mode}<TrendSentence rule={rule} fields={own} role={role} readOnly={readOnly} change={change} loadValues={loadValues} /></FormStep>
     {more}
+    {output}
   </>
   return <>
     <FormStep title="对象" hint="判断的是什么：汇总后的每个对象，或每一行明细">
@@ -1180,14 +1359,14 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
     </FormStep>
     <FormStep title="指标" hint="判断要用到的数，点名称修改算法；逐行判断时可直接用字段，需要两个字段运算时再加指标">
       {metrics.map((item, index) => <span key={item.metricId} className="rule-token rule-token-chip rule-metric-chip" data-tone="metric" data-active={item.metricId === editing || undefined}>
-        <button type="button" className="rule-metric-name" aria-expanded={item.metricId === editing} title="点击修改算法" aria-label={'修改指标 ' + metricLabel(item, byId)}
-          onClick={() => setEditing(item.metricId === editing ? undefined : item.metricId)}>{metricLabel(item, byId)}</button>
-        {!readOnly && <button type="button" aria-label={'移除指标 ' + metricLabel(item, byId)}
+        <button type="button" className="rule-metric-name" aria-expanded={item.metricId === editing} title="点击修改算法" aria-label={'修改指标 ' + metricLabel(item, byId, metrics)}
+          onClick={() => setEditing(item.metricId === editing ? undefined : item.metricId)}>{metricLabel(item, byId, metrics)}</button>
+        {!readOnly && <button type="button" aria-label={'移除指标 ' + metricLabel(item, byId, metrics)}
           onClick={() => set({ metrics: metrics.filter((_, position) => position !== index) })}><X size={13} aria-hidden="true" /></button>}
       </span>)}
       {!readOnly && <button type="button" className="rule-add-inline" onClick={() => { const added = newMetric(); set({ metrics: [...metrics, added] }); setEditing(added.metricId) }}>＋ 指标</button>}
-      {/* 计算指标：直接给出「指标 A、运算、指标 B」，第二个指标由作者选择，避免默认凑出没有意义的公式。 */}
-      {!readOnly && <button type="button" className="rule-add-inline" title="用两个指标计算出新指标，如 利润 = 收入 − 成本" onClick={() => {
+      {/* 计算指标：直接给出「第一项、运算、第二项」，第二项由作者选择，避免默认凑出没有意义的公式。 */}
+      {!readOnly && <button type="button" className="rule-add-inline" title="用字段、已有的指标或固定数值算出新指标，如 利润 = 收入 − 成本、成本（万元） = 成本 ÷ 10000" onClick={() => {
         const field = own.find(item => role(item) === 'metric')
         const added: Metric = { metricId: newId('m_'), aggregation: isGrouped ? 'sum' : '', fieldId: field?.fieldId ?? '', operator: '-', rightFieldId: '' }
         set({ metrics: [...metrics, added] })
@@ -1196,8 +1375,47 @@ function RuleForm({ template, rule, fields, role, readOnly, change, loadValues, 
       {metric && <div className="rule-metric-editor">{metricEditor(metric, metricIndex)}
         <button type="button" className="rule-add-inline" onClick={() => setEditing(undefined)}>完成</button></div>}
     </FormStep>
-    <FormStep title="判断">{mode}<div className="rule-cases"><TemplateBody template={template} rule={rule} options={resultOptions} readOnly={readOnly} set={set} loadValues={loadValues} within={within} /></div></FormStep>
+    <FormStep title="规则" hint="可以添加多条，从上到下依次执行，共同写入这个数据集的一份结果">
+      {parts.length > 0 && <ol className="rule-parts" aria-label="业务规则">{parts.map((part, index) => {
+        const view = partView(rule, part)
+        const template = templateOf(view)
+        const label = '规则 ' + (index + 1)
+        const Icon = templates.find(item => item.value === template)!.icon
+        // 本条规则自己的总分在前，其后是排在前面的评分规则的总分。
+        const options = [...refOptions(view, fields, role, 'result'), ...scoreOptions(parts.slice(0, index))]
+        const problems = part.disabled ? [] : issues(index)
+        return <li key={part.partId} className="rule-part" data-disabled={part.disabled || undefined}>
+          <div className="rule-sentence-head">
+            <span className="rule-template-icon"><Icon size={16} aria-hidden="true" /></span>
+            <Token label={label + ' 的类型'} tone="dataset" value={template} disabled={readOnly}
+              onChange={value => setPart(index, distinctColumns(partOf(part, withTemplate(view, value as Template, fields, role)), parts.filter(item => item !== part)))}>
+              {templates.map(item => <option key={item.value} value={item.value} data-hint={item.summary}>{item.label}</option>)}
+            </Token>
+            <TokenInput label={label + ' 的名称（可选）'} width={8} placeholder="规则名称" value={part.name ?? ''} disabled={readOnly} onChange={name => setPart(index, { ...part, name: name || undefined })} />
+            {part.disabled && <Badge>已停用</Badge>}
+            {!readOnly && <span className="rule-sentence-actions">
+              <label className="check"><input type="checkbox" checked={!part.disabled} onChange={event => setPart(index, { ...part, disabled: event.target.checked ? undefined : true })} />启用</label>
+              {parts.length > 1 && <OrderButtons name={label} index={index} length={parts.length} move={(from, to) => {
+                const next = [...parts]
+                next.splice(to, 0, ...next.splice(from, 1))
+                set({ parts: next })
+              }} />}
+              <Button className="icon-button" title={'复制' + label} aria-label={'复制' + label} onClick={() => set({ parts: [...parts.slice(0, index + 1),
+                distinctColumns({ ...structuredClone(part), partId: newId('r_') }, parts), ...parts.slice(index + 1)] })}><Copy size={16} aria-hidden="true" /></Button>
+              <RemoveButton name={'删除' + label} onClick={() => set({ parts: parts.filter((_, position) => position !== index), sort: rule.sort?.filter(item => item.ref !== scorePrefix + part.partId) })} />
+            </span>}
+          </div>
+          {template === 'expression' && parts.length === 1 && mode}
+          <div className="rule-cases"><TemplateBody template={template} rule={view} options={options} readOnly={readOnly} set={patch => setPart(index, partOf(part, { ...view, ...patch }))} loadValues={loadValues} within={within} /></div>
+          {problems.length > 0 && <ul className="rule-sentence-issues" role="status">{problems.map((issue, position) => <li key={position}>{issue.message}</li>)}</ul>}
+        </li>
+      })}</ol>}
+      {!readOnly && (picking || !parts.length ? <TemplateGallery cancel={parts.length ? () => setPicking(false) : undefined} choose={addPart} />
+        : <button type="button" className="rule-add-inline" onClick={() => setPicking(true)}>＋ 添加规则</button>)}
+      {readOnly && !parts.length && <span className="rule-word">没有业务规则，直接输出上面的统计结果</span>}
+    </FormStep>
     {more}
+    {output}
   </>
 }
 
@@ -1253,7 +1471,9 @@ function RuleValues({ tableId, related, load, children }: {
 }
 
 const builderHelp = [
-  '先选业务规则的类型，再点选内容，不需要写文字。每条规则产出一份结果，保存后由平台自动映射为算子链路。',
+  '先添加数据集，再为它添加一条或多条规则，全部点选，不需要写文字。同一个数据集的规则共同决定一份输出，保存后由平台自动映射为算子链路。',
+  '执行先后：规则从上到下依次执行，前面过滤掉的不再参与后面的判断；后面的规则可以使用前面评分规则的总分。',
+  '对象与指标：每个数据集只选一次，各条规则共用。同一数据集需要另一种汇总方式时，再添加一次该数据集，得到另一份输出。',
   '· 分类规则：每个对象归入一个类别，从上到下取第一个满足的。',
   '· 标签规则：满足条件就打上标签，一个对象可以有多个标签，每个标签一列。',
   '· 风险规则：按条件判定高、中、低风险，可只列出有风险的对象。',
@@ -1262,7 +1482,9 @@ const builderHelp = [
   '· 条件表达式：自由组合多个条件，或判断指标是否连续增长、下降。条件之间点「且 / 或」切换。',
   '括号：每类规则的条件都可以点「＋ 括号」，括号内外各有自己的「且 / 或」，例如 金额超过 1000 且（状态为已退货 或 状态为待发货）。',
   '指标：点名称修改算法。可只统计满足条件的明细，或求占全部的比例、排名。',
-  '计算指标：用两个指标加减乘除得出新指标，例如 利润 = 收入 − 成本，之后可直接用于判断与评分。',
+  '计算指标：用加减乘除得出新指标，例如 利润 = 收入 − 成本。第二项可以是固定数值，用来换算单位：元换成万元 ÷ 10000，万元换成元 × 10000。',
+  '算好的指标可以继续参与其他计算，例如先算 成本（元），再算 利润 = 收入 − 成本（元），先后顺序由平台安排。',
+  '输出：每个数据集的最后点选结果包含哪些字段，各条规则新增的列也在其中，拖动可调整先后。默认全部输出；不输出的字段仍可用于判断与排序。',
   '更多设置：关联另一个数据集、只看部分数据（如本月）、指定期间以计算环比与同比、排序与取前几行。',
 ].join('\n')
 
@@ -1275,9 +1497,8 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
   loadFieldValues?: (tableId: string, fieldId: string, signal: AbortSignal) => Promise<unknown[]>
 }) {
   const titleId = useId()
-  // 当前展开的规则；没有点过时，只有一条规则就直接展开。
+  // 当前展开的数据集；没有点过时，只有一个就直接展开。
   const [opened, setOpened] = useState<string | null>()
-  const [picking, setPicking] = useState(false)
   // 展开、收起、排序与删除时，其余规则平滑移到新位置。
   const list = useRef<HTMLOListElement>(null)
   useListMotion(list, ':scope > li')
@@ -1320,8 +1541,16 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
   /** 规则改用另一个数据集：已在单元中的直接引用；从目录选取的先加入单元。规则内容按新数据集的字段重新给出。 */
   const chooseDataset = (index: number, value: string) => {
     const rule = rules[index]
-    const replace = (datasetId: string, fields: Field[], added?: SceneDataset) => update(rules.map((item, position) => position === index
-      ? withTemplate({ ...newRule(datasetId, fields, roleOf(datasetId)), ruleId: rule.ruleId, enabled: rule.enabled, name: rule.name }, templateOf(rule), fields, roleOf(datasetId)) : item), added)
+    const replace = (datasetId: string, fields: Field[], added?: SceneDataset) => {
+      const base = { ...newRule(datasetId, fields, roleOf(datasetId)), ruleId: rule.ruleId, enabled: rule.enabled, name: rule.name }
+      // 规则的类型与名称保留，条件按新数据集的字段重新给出；趋势判断改为条件组合。
+      const before: Part[] = rule.kind === 'trend' ? [{ partId: newId('r_'), template: 'expression' }] : rule.parts ?? []
+      const parts = before.reduce<Part[]>((done, { partId, name, disabled, template }) => {
+        const part: Part = { partId, name, disabled }
+        return [...done, distinctColumns(partOf(part, withTemplate(partView(base, part), template ?? 'expression', fields, roleOf(datasetId))), done)]
+      }, [])
+      update(rules.map((item, position) => position === index ? { ...base, parts } : item), added)
+    }
     if (value.startsWith('table:')) {
       const table = catalog.find(item => item.tableId === value.slice(6))
       if (!table) return
@@ -1360,33 +1589,35 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
   ]
   const available = datasets.length + catalog.length > 0
   const used = datasets.filter(dataset => rules.some(rule => rule.datasetId === dataset.datasetId || rule.related?.some(item => item.datasetId === dataset.datasetId)) && fieldsOf(dataset.datasetId).length > 0)
-  // 只有一个数据集时新规则直接沿用它，否则先在句式里选择。
-  const initial = datasets.length === 1 ? datasets[0].datasetId : rules.at(-1)?.datasetId ?? ''
+  // 第一次配置且只有一个数据集时直接使用它，其余情况由作者选择。
+  const initial = !rules.length && datasets.length === 1 ? datasets[0].datasetId : ''
+  const addDataset = () => {
+    const added = newRule(initial, fieldsOf(initial), roleOf(initial))
+    update([...rules, added])
+    reveal(added.ruleId)
+  }
   return <section className="rule-builder" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">
-      <h3 id={titleId}>业务规则<HelpTip label="规则配置说明" text={builderHelp} /><span className="rule-product-count">{rules.length}</span></h3>
+      <h3 id={titleId}>业务规则<HelpTip label="规则配置说明" text={builderHelp} /><span className="rule-product-count">{rules.reduce((sum, rule) => sum + (rule.kind === 'trend' ? 1 : rule.parts?.length ?? 0), 0)}</span></h3>
       {!readOnly && available && <div className="actions">
         {openDataScope && datasets.length > 0 && <Button onClick={openDataScope}>数据集设置</Button>}
-        {rules.length > 0 && !picking && <AddButton onClick={() => setPicking(true)}>添加规则</AddButton>}
+        <AddButton onClick={addDataset}>添加数据集</AddButton>
       </div>}
     </div>
     {!available && <Guidance tone="warning">数据集目录中还没有可用的数据集。请先在「数据中心」登记数据源并建立数据集，再回到这里配置规则。</Guidance>}
-    {!readOnly && available && (picking || !rules.length) && <TemplateGallery cancel={rules.length ? () => setPicking(false) : undefined} choose={template => {
-      const added = withTemplate(newRule(initial, fieldsOf(initial), roleOf(initial)), template, fieldsOf(initial), roleOf(initial))
-      update([...rules, added])
-      reveal(added.ruleId)
-      setPicking(false)
-    }} />}
-    {readOnly && !rules.length && <Empty>还没有业务规则。</Empty>}
-    {rules.length > 0 && <ol ref={list} className="rule-sentence-rows" aria-label="规则列表">{rules.map((rule, index) => {
+    {available && !rules.length && <Empty>{readOnly ? '还没有业务规则。' : '点「添加数据集」开始：选好数据集后，为它添加一条或多条规则，再选择输出哪些字段。'}</Empty>}
+    {rules.length > 0 && <ol ref={list} className="rule-sentence-rows" aria-label="数据集列表">{rules.map((rule, index) => {
       const fields = fieldsOf(rule.datasetId)
       const known = names.has(rule.datasetId)
       const problems = rule.enabled && rule.datasetId ? issuesOf(index) : []
+      const partPath = (at: number) => `/config/structuredRules/${index}/parts/${at}/`
       const mapped = mapping?.rules.find(item => item.ruleId === rule.ruleId)
       const edit = (next: StructuredRule) => update(rules.map((item, position) => position === index ? next : item))
-      const label = '规则 ' + (index + 1)
-      const template = templateOf(rule)
-      const meta = templates.find(item => item.value === template)!
+      const label = '数据集 ' + (index + 1)
+      const parts = rule.parts ?? []
+      // 展开时各条规则的问题显示在规则下方，这里只列出其余的。
+      const own = rule.kind === 'trend' ? problems : problems.filter(issue => !parts.some((_, at) => issue.field?.startsWith(partPath(at))))
+      const repeated = !!rule.datasetId && rules.some((item, position) => position !== index && item.datasetId === rule.datasetId)
       const open = opened === undefined ? rules.length === 1 : opened === rule.ruleId
       const role = ruleRole(rule)
       return <li key={rule.ruleId} ref={node => {
@@ -1395,13 +1626,10 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
         node.scrollIntoView({ block: 'start', behavior: duration(node, '--motion-normal') ? 'smooth' : 'auto' })
       }} className="rule-sentence-row" data-disabled={!rule.enabled || undefined} data-invalid={problems.length > 0 || undefined}>
         <div className="rule-sentence-head">
-          <span className="rule-template-icon"><meta.icon size={18} aria-hidden="true" /></span>
-          {open && !readOnly ? <>
-            <Token label={label + ' 的类型'} tone="dataset" value={template} onChange={value => edit(withTemplate(rule, value as Template, ruleFields(rule), role))}>
-              {templates.map(item => <option key={item.value} value={item.value} data-hint={item.summary}>{item.label}</option>)}
-            </Token>
-            {rule.kind !== 'trend' && <TokenInput label="规则名称（可选）" width={8} placeholder="规则名称" value={rule.name ?? ''} onChange={name => edit({ ...rule, name: name || undefined })} />}
-          </> : <span className="rule-title"><strong>{rule.name || meta.label}</strong>{rule.name && <small>{meta.label}</small>}</span>}
+          <span className="rule-template-icon"><Database size={18} aria-hidden="true" /></span>
+          <span className="rule-title"><strong>{names.get(rule.datasetId) ?? '尚未选择数据集'}</strong>
+            <small>{rule.kind === 'trend' ? '1 条规则' : parts.length ? parts.length + ' 条规则' : '没有规则'}{!open && rule.name ? ' · ' + rule.name : ''}</small></span>
+          {open && !readOnly && rule.kind !== 'trend' && <TokenInput label={label + ' 的结果名称（可选）'} width={8} placeholder="结果名称" value={rule.name ?? ''} onChange={name => edit({ ...rule, name: name || undefined })} />}
           {mapped?.ref && rule.enabled && <Badge tone="primary">{mapped.ref}</Badge>}
           {!rule.enabled && <Badge>已停用</Badge>}
           <span className="rule-sentence-actions">
@@ -1423,19 +1651,21 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
               {open ? <ChevronUp size={17} aria-hidden="true" /> : <ChevronDown size={17} aria-hidden="true" />}</Button>
           </span>
         </div>
-        {!open && <p className="rule-summary">{names.get(rule.datasetId) ?? '尚未选择数据集'}{mapped?.sentence ? '：' + mapped.sentence : ''}</p>}
+        {!open && mapped?.sentence && <p className="rule-summary">{mapped.sentence}</p>}
         {open && <div className="rule-form">
           <FormStep title="数据">
-            <DatasetPicker label={label + ' 的数据集'} value={rule.datasetId} choices={choices} disabled={readOnly} invalid={!!rule.datasetId && !known}
+            <DatasetPicker label={label} value={rule.datasetId} choices={choices} disabled={readOnly} invalid={!!rule.datasetId && !known}
               onChange={value => chooseDataset(index, value)} />
             {!rule.datasetId && <span className="rule-word">选择后继续填写</span>}
+            {repeated && <span className="rule-word">这个数据集在本单元中还有另一份输出；要写进同一份结果，请到那一组里添加规则</span>}
             {known && !fields.length && <span className="rule-word">正在读取该数据集的字段…</span>}
           </FormStep>
           {fields.length > 0 && <RuleValues tableId={tableOf(rule.datasetId)?.tableId} related={Object.fromEntries((rule.related ?? []).map(item => [item.datasetId, tableOf(item.datasetId)?.tableId ?? '']))} load={loadFieldValues}>{loadValues =>
-            <RuleForm template={template} rule={rule} fields={ruleFields(rule)} role={role} readOnly={readOnly} change={edit} loadValues={loadValues}
-              choices={choices} chooseRelated={(at, value) => chooseRelated(index, at, value)} />}</RuleValues>}
+            <RuleForm rule={rule} fields={ruleFields(rule)} role={role} readOnly={readOnly} change={edit} loadValues={loadValues}
+              choices={choices} chooseRelated={(at, value) => chooseRelated(index, at, value)} columns={mapped?.columns ?? []}
+              issues={at => problems.filter(issue => issue.field?.startsWith(partPath(at)))} />}</RuleValues>}
         </div>}
-        {problems.length > 0 && <ul className="rule-sentence-issues" role="status">{problems.map((issue, position) => <li key={position}>{issue.message}</li>)}</ul>}
+        {(open ? own : problems).length > 0 && <ul className="rule-sentence-issues" role="status">{(open ? own : problems).map((issue, position) => <li key={position}>{issue.message}</li>)}</ul>}
       </li>
     })}</ol>}
     {used.length > 0 && <details className="rule-more rule-roles">
@@ -1461,7 +1691,7 @@ export function RuleMappingView({ mapping, loading, error, count, title }: {
   return <div className="rule-mapping" aria-busy={loading || undefined}>
     <p className="rule-mapping-summary" role="status">
       <Badge tone={mapping.issues.length ? 'warning' : 'success'}>{mapping.issues.length ? `${mapping.issues.length} 处待修正` : '已全部映射'}</Badge>
-      <span>{mapped} 条规则映射为 {mapping.flow.datasets.length} 套加工步骤、共 {steps} 步{mapping.issues.length ? '；待修正的规则不会进入链路' : ''}。</span>
+      <span>{mapped} 个数据集的规则映射为 {mapping.flow.datasets.length} 套加工步骤、共 {steps} 步{mapping.issues.length ? '；待修正的数据集不会进入链路' : ''}。</span>
     </p>
     {/* 链路细节默认收起：配置规则时先看规则本身，需要核对步骤时再展开。 */}
     {mapping.flow.datasets.length > 0 && <details className="rule-flow-disclosure">
