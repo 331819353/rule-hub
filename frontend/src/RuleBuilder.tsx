@@ -2,6 +2,7 @@ import { duration, useListMotion } from './Motion'
 import { Calculator, ChevronDown, ChevronUp, Copy, Gauge, Shapes, ShieldAlert, Tags, Workflow, X, type LucideIcon } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, arrayValue, objectValue, textValue, type Field, type Issue, type JsonObject, type SourceTable } from './api'
+import { DatasetPicker, type DatasetChoice } from './DatasetPicker'
 import { ChainFlowDiagram, type ChainFlow } from './ProcessingChains'
 import { sceneDatasetNames, sceneDatasets, withSceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
 import { unitParameterBindings } from './parameterAssetConfig'
@@ -692,9 +693,6 @@ function OperandWhere({ fieldId, where, fields, role, readOnly, change, loadValu
   </span>
 }
 
-/** 可以关联的数据集：本单元已使用的，以及数据集目录中的（值为 table:结果表标识）。 */
-type DatasetChoice = { value: string; label: string; catalog: boolean }
-
 /**
  * 关联子句：把另一个数据集接进规则。选定后它的字段出现在维度、条件与指标的选项中：
  * 用作维度或条件时逐行带入；用作指标时先在该数据集上按维度汇总再对齐，不会重复累加。
@@ -714,14 +712,8 @@ function RelatedClause({ rule, fields, role, choices, readOnly, change, choose }
     const taken = new Set([rule.datasetId, ...related.filter((_, position) => position !== index).map(entry => entry.datasetId)])
     const usable = choices.filter(choice => !taken.has(choice.value))
     return <Clause key={index} label="关联" hint="关联另一个数据集：它的字段可用作维度、条件或指标" remove={readOnly ? undefined : () => change(related.filter((_, position) => position !== index))}>
-      <Token label="关联的数据集" tone="dataset" value={item.datasetId} disabled={readOnly} onChange={value => value && choose(index, value)}>
-        <option value="">选择数据集</option>
-        {item.datasetId && !usable.some(choice => choice.value === item.datasetId) && <option value={item.datasetId}>已移除的数据集</option>}
-        {[false, true].map(catalog => {
-          const list = usable.filter(choice => choice.catalog === catalog)
-          return list.length > 0 && <optgroup key={String(catalog)} label={catalog ? '从数据集目录选取' : '本单元已使用'}>{list.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</optgroup>
-        })}
-      </Token>
+      <DatasetPicker label="关联的数据集" value={item.datasetId} choices={usable} disabled={readOnly}
+        invalid={!!item.datasetId && !usable.some(choice => choice.value === item.datasetId)} onChange={value => choose(index, value)} />
       {item.datasetId && right.length > 0 && <>
         <span className="rule-word">，对应关系</span>
         {keys.map((key, position) => <span key={position} className="rule-metric">
@@ -1358,8 +1350,14 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
     const added: SceneDataset = { datasetId: 'ds_' + crypto.randomUUID().slice(0, 12), name: table.name, sourceId: table.sourceId, tableId: table.tableId }
     replace(added.datasetId, table.fields ?? [], added)
   }
-  const choices: DatasetChoice[] = [...datasets.map(dataset => ({ value: dataset.datasetId, label: names.get(dataset.datasetId) ?? '', catalog: false })),
-    ...catalog.map(table => ({ value: 'table:' + table.tableId, label: (table.name || table.tableId) + (table.sourceName ? ' · ' + table.sourceName : ''), catalog: true }))]
+  /** 可选的数据集：分析单元内置的（值为数据集标识）在前，其后是数据集目录中的通用数据集（值为 table:结果表标识）。 */
+  const choices: DatasetChoice[] = [
+    ...datasets.map(dataset => {
+      const table = tableOf(dataset.datasetId)
+      return { value: dataset.datasetId, label: names.get(dataset.datasetId) ?? '', catalog: false, source: table?.sourceName, code: table?.assetCode, fields: table?.fields?.length }
+    }),
+    ...catalog.map(table => ({ value: 'table:' + table.tableId, label: table.name || table.tableId, catalog: true, source: table.sourceName, code: table.assetCode, fields: table.fields?.length })),
+  ]
   const available = datasets.length + catalog.length > 0
   const used = datasets.filter(dataset => rules.some(rule => rule.datasetId === dataset.datasetId || rule.related?.some(item => item.datasetId === dataset.datasetId)) && fieldsOf(dataset.datasetId).length > 0)
   // 只有一个数据集时新规则直接沿用它，否则先在句式里选择。
@@ -1428,17 +1426,8 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
         {!open && <p className="rule-summary">{names.get(rule.datasetId) ?? '尚未选择数据集'}{mapped?.sentence ? '：' + mapped.sentence : ''}</p>}
         {open && <div className="rule-form">
           <FormStep title="数据">
-            <Token label={label + ' 的数据集'} tone="dataset" value={rule.datasetId} disabled={readOnly} invalid={!!rule.datasetId && !known}
-              onChange={value => value && chooseDataset(index, value)}>
-              <option value="">选择数据集</option>
-              {!!rule.datasetId && !known && <option value={rule.datasetId}>已移除的数据集</option>}
-              {datasets.length > 0 && <optgroup label="本单元已使用">
-                {datasets.map(dataset => <option key={dataset.datasetId} value={dataset.datasetId}>{names.get(dataset.datasetId)}</option>)}
-              </optgroup>}
-              {catalog.length > 0 && <optgroup label="从数据集目录选取">
-                {catalog.map(table => <option key={table.tableId} value={'table:' + table.tableId}>{table.name || table.tableId}{table.sourceName ? ' · ' + table.sourceName : ''}</option>)}
-              </optgroup>}
-            </Token>
+            <DatasetPicker label={label + ' 的数据集'} value={rule.datasetId} choices={choices} disabled={readOnly} invalid={!!rule.datasetId && !known}
+              onChange={value => chooseDataset(index, value)} />
             {!rule.datasetId && <span className="rule-word">选择后继续填写</span>}
             {known && !fields.length && <span className="rule-word">正在读取该数据集的字段…</span>}
           </FormStep>

@@ -37,7 +37,7 @@
   .guidance, .notice, .field-error, .empty, .calendar-days {
     animation: rise var(--motion-normal) var(--ease-out);
   }
-  .account-menu, .tooltip:popover-open, .calendar-panel:popover-open, select::picker(select):popover-open {
+  .account-menu, .dataset-picker:popover-open, .tooltip:popover-open, .calendar-panel:popover-open, select::picker(select):popover-open {
     animation: rise var(--motion-fast) var(--ease-out); --rise: 4px;
   }
   /* 保存状态：编辑中呼吸闪烁，保存中旋转，已保存对勾描绘并弹出。 */
@@ -101,6 +101,8 @@
   .rule-summary { animation: appear var(--motion-normal) var(--ease-out); }
   .rule-case, .rule-bracket, .rule-clause, .rule-token-chip, .rule-metric-editor, .rule-subsection, .rule-term-slot > .rule-term > * { animation: pop-in var(--motion-normal) var(--ease-out); }
   .rule-joiner { animation: badge-change var(--motion-medium) var(--ease-spring); transition: background-color var(--motion-fast); }
+  .dataset-picker-source { animation: rise var(--motion-fast) var(--ease-out); --rise: 4px; }
+  .dataset-picker-trigger > svg, .dataset-picker-group-title svg { transition: rotate var(--motion-normal) var(--ease-out); }
   .rule-token, .rule-token-input, .rule-add-inline, .rule-value-choices button { transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast), scale var(--motion-fast) var(--ease-out); }
   :is(.rule-add-inline, .rule-joiner, .rule-value-choices button):active:not(:disabled) { scale: .94; }
   .rule-inline-remove > svg { transition: rotate var(--motion-normal) var(--ease-out); }
