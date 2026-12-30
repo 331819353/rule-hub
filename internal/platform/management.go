@@ -188,6 +188,13 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 				return nil, 0, err
 			}
 		}
+		// 旧版自然语言规则不再进入草稿，恢复时只带回基本信息与数据集设置。
+		if kind == "scenes" {
+			var err error
+			if config, _, err = withoutLegacyRules(config); err != nil {
+				return nil, 0, err
+			}
+		}
 		if !input.Apply {
 			return body{"config": config, "draftRevision": o.DraftRevision, "restoredFromVersion": v.Version, "issues": s.diagnostics(rq, kind, config)}, 200, nil
 		}

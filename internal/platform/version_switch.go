@@ -326,6 +326,13 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 			return nil, 0, err
 		}
 	}
+	// 已发布的版本照原样生效；写回草稿时去掉旧版自然语言规则，只带回基本信息与数据集设置。
+	if kind == "scenes" {
+		var err error
+		if draft, _, err = withoutLegacyRules(draft); err != nil {
+			return nil, 0, err
+		}
+	}
 	if draftChanged {
 		o.DraftBackups = append(o.DraftBackups, draftBackup{ID: "draft_" + randomToken(), DraftRevision: o.DraftRevision,
 			BaseVersion: *o.CurrentVersion, CreatedAt: time.Now().UTC(), Config: o.Config})

@@ -411,6 +411,10 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 				if err := s.validateNewValueSources(rq.tenant, input.Config, nil); err != nil {
 					return nil, 0, err
 				}
+				// 单元只接受点选式规则，仍带着自然语言规则的提交（例如清空前就打开的页面）只保存其余内容。
+				if input.Config, _, err = withoutLegacyRules(input.Config); err != nil {
+					return nil, 0, err
+				}
 				input.Config, err = s.prepareSceneConfig(rq.tenant, input.Config)
 				if err != nil {
 					return nil, 0, err
@@ -537,6 +541,10 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			if err := s.validateNewValueSources(rq.tenant, input.Config, o.Config); err != nil {
 				return nil, 0, err
 			}
+			// 单元只接受点选式规则，仍带着自然语言规则的提交（例如清空前就打开的页面）只保存其余内容。
+			if input.Config, _, err = withoutLegacyRules(input.Config); err != nil {
+				return nil, 0, err
+			}
 			input.Config, err = s.prepareSceneConfig(rq.tenant, input.Config)
 			if err != nil {
 				return nil, 0, err
@@ -592,6 +600,11 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		}
 		if err := s.validate(rq, kind, input.Config); err != nil {
 			return nil, 0, err
+		}
+		if kind == "scenes" {
+			if err := requireStructuredRules(input.Config); err != nil {
+				return nil, 0, err
+			}
 		}
 		response := body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}
 		// 需要算子链路的分析单元附带最近一次效果预览能否发布；纯单元按原流程校验。
@@ -707,7 +720,7 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_scene_effect_cards WHERE tenant_id=$1 AND scene_code=$2", rq.tenant.ID, o.Code); err != nil {
 			return nil, 0, err
 		}
-		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind='scenes' AND object_code=$2", rq.tenant.ID, o.Code); err != nil {
+		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind IN ('scenes', $3) AND object_code=$2", rq.tenant.ID, o.Code, legacyPreviewKind); err != nil {
 			return nil, 0, err
 		}
 		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind=$2 AND starts_with(object_code, $3)", rq.tenant.ID, versionConclusionKind, o.Code+"@"); err != nil {
@@ -845,6 +858,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		var err error
 		publishedConfig, err = s.prepareSceneConfig(rq.tenant, publishedConfig)
 		if err != nil {
+			return nil, 0, err
+		}
+		if err := requireStructuredRules(publishedConfig); err != nil {
 			return nil, 0, err
 		}
 	}

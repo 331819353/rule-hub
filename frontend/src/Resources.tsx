@@ -7,7 +7,7 @@ import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { ChainBadges, OperatorChains } from './OperatorChains'
 import { topicDraftSearchConfig, topicPreviewDefinitions } from './topicPreviewSearch'
 import { StructuredRules } from './StructuredRules'
-import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './SceneFields'
+import { SceneDatasets, repairSceneDatasetBindings } from './SceneFields'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { ParameterManagerDialog } from './ParameterAssets'
 import { EditorViewSwitch, EffectPreviewLayout, useEditorView } from './EffectPreviewLayout'
@@ -16,7 +16,7 @@ import { TopicEffectPreview } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
-import { previewHelp, RuleConfigurationFlow, type RuleSave, type UnitPreviewView } from './RuleConfigurationFlow'
+import { previewHelp, RuleConfigurationFlow, type UnitPreviewView } from './RuleConfigurationFlow'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { DialogHeading, Tabs } from './ui'
@@ -184,7 +184,7 @@ function startingConfig(type: ResourceType): JsonObject {
   const shared = { name: '', description: '' }
   switch (type) {
     case 'scenes': return {
-      ...shared, tags: [], analysisMarkdown: '', datasets: [], agentLogicRules: [], agentStyleRules: [],
+      ...shared, tags: [], analysisMarkdown: '', datasets: [], structuredRules: [],
     }
     case 'topics': return { ...shared, executionMode: 'deep', designMarkdown: '', designAttachments: [], sections: [] }
     case 'conclusion-services': return { ...shared, topicCode: '', topicVersion: 0, sections: [], parameters: [] }
@@ -193,7 +193,7 @@ function startingConfig(type: ResourceType): JsonObject {
 
 type EditorTab = readonly [id: string, name: string]
 
-// 分析单元的页签：规则配置在单元内完成，润色、预览后随单元一起发布。
+// 分析单元的页签：规则配置在单元内完成，预览后随单元一起发布。
 // 规则是配置的入口：数据集在规则句式中选取并自动加入单元，因此规则配置排在前面；
 // 「数据集设置」只在需要筛选、唯一键或接口入参时才用到。
 const sceneTabs: readonly EditorTab[] = [['overview', '基本信息'], ['rules', '规则配置'], ['scope', '数据集设置']]
@@ -202,16 +202,6 @@ const sceneTabs: readonly EditorTab[] = [['overview', '基本信息'], ['rules',
 export function sceneTabAlias(tab: string) {
   if (tab === 'parameters') return 'scope'
   return tab === 'logic' || tab === 'style' || tab === 'workflow' ? 'rules' : tab
-}
-
-/**
- * 规则草稿在表单中的取值：逻辑、样式规则草稿与（可选）润色结果。
- * 用于判断草稿是否改动，以及“只有润色结果变化”这种可随发布一并保存的情况。
- */
-export function ruleDraftValues(config?: JsonObject, includeOptimization = true) {
-  const values: JsonObject = { agentLogicRules: config?.agentLogicRules, agentStyleRules: config?.agentStyleRules }
-  if (includeOptimization) values.ruleOptimization = config?.ruleOptimization
-  return values
 }
 
 function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
@@ -444,10 +434,10 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   }
 
   /**
-   * 保存草稿。polishAfter 表示新建后跳转到正式地址时继续执行“生成润色”。
+   * 保存草稿。runAfter 表示新建后跳转到正式地址时继续执行「运行规则」。
    * keepEdits 仅由自动保存传入（保存开始时的表单），见 updateResource。
    */
-  async function persistDraft(stored: JsonObject, signal?: AbortSignal, polishAfter = false, keepEdits?: JsonObject): Promise<Resource> {
+  async function persistDraft(stored: JsonObject, signal?: AbortSignal, runAfter = false, keepEdits?: JsonObject): Promise<Resource> {
     const trimmedCode = code.trim()
     const body = exists
       ? { draftRevision: savedRef.current.draftRevision, config: stored }
@@ -465,14 +455,14 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       navigate(resourceHref(root, type, complete.code) + '?tab=' + selectedTabRef.current, { replace: true, force: true, stay: true })
     } else if (!exists) {
       const nextPath = resourceHref(root, type, complete.code)
-      carryPreview(nextPath, polishAfter ? { ...previewSettings, polish: true } : previewSettings)
+      carryPreview(nextPath, runAfter ? { ...previewSettings, run: true } : previewSettings)
       navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
     } else setAutoSave({ state: 'saved' })
     return complete
   }
 
   /**
-   * 自动保存一次当前表单。与手动保存走同一条路径（分析单元经规则流程决定是否保留润色），
+   * 自动保存一次当前表单。与手动保存走同一条路径，
    * 但不设置 busy，表单保持可编辑；失败时记录失败的表单，直到再次编辑才重试。
    */
   async function runAutoSave() {
@@ -483,13 +473,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     setAutoSave({ state: 'saving' })
     const run = (async () => {
       const edited = isTopic ? topicDraftSearchConfig(config) : config
-      const persist = async (stored = edited) => {
-        if (stored !== edited) setConfig(stored)
-        const complete = await persistDraft(stored, controller.signal, false, stored !== edited ? stored : snapshot)
-        return complete.config ?? stored
-      }
-      if (isScene && ruleSaveBridge.current) await ruleSaveBridge.current(persist, controller.signal)
-      else await persist()
+      await persistDraft(edited, controller.signal, false, snapshot)
     })()
     autoSaving.current = run
     try {
@@ -512,32 +496,12 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     await autoSaving.current?.catch(() => undefined)
   }
 
-  // Auto-persist a freshly generated polish result so reopening the editor keeps
-  // it. The polish card remains responsible for generating; this only stores it.
-  async function persistPolish(stored: JsonObject): Promise<Resource> {
-    if (busy || !canEdit) throw new Error('当前无法保存润色结果。')
-    await settleAutoSave()
-    begin('save')
-    const controller = new AbortController()
-    saving.current = controller
-    try {
-      setConfig(stored)
-      return await persistDraft(stored, controller.signal)
-    } catch (problem) {
-      await handleFailure(problem)
-      throw problem
-    } finally {
-      saving.current = undefined
-      setBusy('')
-    }
-  }
-
   /**
-   * 点“生成润色”前自动保存当前表单，不需要另点保存。
-   * 已有单元返回保存后的资源，按新修订继续润色；新建单元会跳转到正式地址并在那里自动继续，返回 undefined。
+   * 点「运行规则」前自动保存当前表单，不需要另点保存。
+   * 已有单元返回保存后的资源，按新修订继续运行；新建单元会跳转到正式地址并在那里自动继续，返回 undefined。
    */
-  async function saveForPolish(stored: JsonObject): Promise<Resource | undefined> {
-    if (busy || !canEdit) throw new Error('当前无法保存规则草稿。')
+  async function saveBeforeRun(stored: JsonObject): Promise<Resource | undefined> {
+    if (busy || !canEdit) throw new Error('当前无法保存规则。')
     await settleAutoSave()
     begin('save')
     const controller = new AbortController()
@@ -573,18 +537,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     saving.current = controller
     try {
       const edited = isTopic ? topicDraftSearchConfig(config) : config
-      // The rule flow hands over the config to store, so a dropped polish answer is
-      // also dropped from the form the save leaves behind.
-      const persist = async (stored = edited) => {
-        if (stored !== edited) setConfig(stored)
-        const complete = await persistDraft(stored, controller.signal)
-        return complete.config ?? stored
-      }
-      // 分析单元经规则流程保存：润色结果只在仍对应已保存规则时保留。
-      // 润色本身只从润色卡片发起，保存不会触发润色。
-      if (isScene && ruleSaveBridge.current) {
-        await ruleSaveBridge.current(persist, controller.signal)
-      } else await persist()
+      await persistDraft(edited, controller.signal)
     } catch (problem) {
       await handleFailure(problem)
     } finally {
@@ -714,7 +667,6 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     }}>{name}</a>
   }
 
-  const ruleSaveBridge = useRef<RuleSave | undefined>(undefined)
   const saving = useRef<AbortController | undefined>(undefined)
   useEffect(() => () => { saving.current?.abort(); autoSaveAbort.current?.abort() }, [])
   // 有改动后 3 秒自动保存；保存后仍有新改动（草稿修订变化）则再隔 3 秒保存。计时不因持续输入重置，
@@ -755,12 +707,11 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets} loadFieldValues={loadFieldValues} manager={parameterManager} />
       <StructuredRules {...shared} tables={tables.data} />
     </div>
-    {/* 规则配置页签：编写规则草稿、生成润色；结论预览挂到共用的效果预览面板。
-        流程在其他页签也保持挂载，切换页签不丢失润色进度与预览结果。 */}
+    {/* 规则配置页签：点选规则并映射链路；结论预览挂到共用的效果预览面板。
+        流程在其他页签也保持挂载，切换页签不丢失运行进度与预览结果。 */}
     {isScene && <div hidden={selectedTab !== 'rules'}><RuleConfigurationFlow {...shared} base={base} savedConfig={saved.config} tables={tables.data}
-      assets={parameterAssets} saveBridge={ruleSaveBridge}
-      persistPolish={persistPolish} saveForPolish={saveForPolish} autoPolish={initialPreview?.polish}
-      canPolish={canEdit && canPreview}
+      assets={parameterAssets}
+      saveBeforeRun={saveBeforeRun} autoRun={initialPreview?.run} canRun={canEdit && canPreview}
       path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision}
       previewUnavailable={!saved.draftRevision ? '点击「运行规则」会先创建分析单元再运行；创建后可查看效果预览。' : undefined}
       openPreview={() => editorView.setView('preview')} loadFieldValues={loadFieldValues}
@@ -932,7 +883,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       {!!validation?.warnings?.length && <Guidance tone="warning">可以发布，但请先确认：{validation.warnings.join('')}</Guidance>}
       {validation?.preview && !validation.preview.ready && <Guidance tone="warning">单元可以发布，但不会产生新的链路版本：{validation.preview.reason}发布后请重新编排，结论通过核验后会自动发布对应的链路。</Guidance>}
       {validation && isScene && !validation.preview && textValue(saved.config?.analysisMarkdown).trim() !== '' &&
-        <Guidance tone="warning">设计思路中没有已整理、可计算的指标，发布后只展示授权记录数。需要计算指标时，请返回规则配置生成润色。</Guidance>}
+        <Guidance tone="warning">此分析单元没有规则，发布后只展示授权记录数。需要计算指标时，请先在「规则配置」中添加规则。</Guidance>}
       {validation?.preview?.ready && <PreviewReleaseSummary value={validation.preview} />}
       {isTopic && validation?.units && <section className="fields"><h3>使用的最新版本</h3>
         <p className="muted">主题发布后仍跟随单元与链路的最新版本，只在平台内使用；对外提供服务请到「数据服务 → 发行管理」发布。</p>

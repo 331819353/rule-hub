@@ -49,6 +49,7 @@ type tenantState struct {
 	OutputServicePolicy    int                           `json:"outputServicePolicy,omitempty"`
 	OwnershipPolicy        int                           `json:"ownershipPolicy,omitempty"`
 	ChainPolicy            int                           `json:"chainPolicy,omitempty"`
+	RulePolicy             int                           `json:"rulePolicy,omitempty"`
 	CapabilityGaps         json.RawMessage               `json:"capabilityGaps,omitempty"`
 }
 
@@ -184,6 +185,9 @@ func (s store) migrate(ctx context.Context) error {
 	if err := migrateOperatorChains(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateLegacyRules(ctx, tx); err != nil {
+		return err
+	}
 	if err := migrateKeyBindings(ctx, tx); err != nil {
 		return err
 	}
@@ -216,7 +220,7 @@ func newTenant(id, name, status, user string, grants map[string]grant) tenantSta
 		ID: id, Name: name, Status: status, Members: map[string]string{user: "tenant_admin"},
 		MemberGrants: map[string]map[string]grant{user: grants},
 		Resources:    map[string]map[string]*object{}, Callers: make(map[string]*caller),
-		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{}, APIBasePolicy: 1, VersionReferencePolicy: 1, OutputServicePolicy: 1, OwnershipPolicy: 1,
+		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{}, APIBasePolicy: 1, VersionReferencePolicy: 1, OutputServicePolicy: 1, OwnershipPolicy: 1, RulePolicy: 1,
 	}
 }
 

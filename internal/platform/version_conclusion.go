@@ -52,6 +52,12 @@ func (s *Server) versionConclusion(rq *request, o *object, v *version) (any, int
 	if record, found, err = s.loadEffectPreviewHistory(ctx, rq, "scenes", o.Code, v.Config); err != nil {
 		return nil, 0, err
 	}
+	// 旧规则清空时，当时的预览已移到单独的类别。
+	if !found {
+		if record, found, err = s.pickPreviewHistory(ctx, rq, legacyPreviewKind, o.Code, chainDigest(v.Config)); err != nil {
+			return nil, 0, err
+		}
+	}
 	if !found {
 		return body{"exists": false}, 200, nil
 	}

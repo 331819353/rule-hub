@@ -235,6 +235,19 @@ func (s *Server) sceneConfigAccess(rq *request, cfg engine.Config, edit bool) bo
 	return true
 }
 
+// requireStructuredRules 要求点选式配置的单元至少启用一条规则才能发布：清空旧规则后的单元还没有新规则，
+// 此时发布会让跟随它的主题失去计算内容。只在发布与发布前检查时调用，不影响保存和预览。
+func requireStructuredRules(raw json.RawMessage) error {
+	cfg, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return err
+	}
+	if cfg.Structured() && !slices.ContainsFunc(cfg.StructuredRules, func(rule engine.StructuredRule) bool { return rule.Enabled }) {
+		return badConfig("/config/structuredRules", "请先在「规则配置」中添加并启用规则，再发布")
+	}
+	return nil
+}
+
 func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 	issues := engine.AgentConfigIssues(cfg)
 	if len(issues) == 0 {
