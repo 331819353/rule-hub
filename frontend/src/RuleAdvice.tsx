@@ -20,7 +20,7 @@ export type RuleAdvice = {
 /** 打开草稿对话框的请求：ruleId 为空时新增；instruction 是预先填入的建议文字。 */
 export type DraftRequest = { id: number; style: boolean; ruleId?: string; instruction?: string; datasetIds?: string[] }
 /** 建议所指的其他页签。 */
-export type AdviceTab = 'overview' | 'scope' | 'parameters'
+export type AdviceTab = 'overview' | 'scope'
 
 const levels: Record<RuleAdvice['level'], { label: string; icon: LucideIcon }> = {
   required: { label: '需要修改', icon: CircleAlert },
@@ -33,7 +33,7 @@ const targets: Record<AdviceTarget, { place: string; tab?: AdviceTab }> = {
   style: { place: '规则配置 › 样式规则草稿' },
   design: { place: '基本信息 › 设计思路', tab: 'overview' },
   datasets: { place: '数据范围 › 数据集', tab: 'scope' },
-  parameters: { place: '统一参数', tab: 'parameters' },
+  parameters: { place: '数据集设置 › 筛选条件', tab: 'scope' },
 }
 
 /**
@@ -51,7 +51,7 @@ export function legacyAdvice(note: string): RuleAdvice {
     style: ['补充展示要求', '添加一条样式规则草稿，写明排序字段与方向、展示哪些字段或保留几位小数，例如「按销售额从高到低排列，占比保留两位小数」。'],
     design: ['核对设计思路的文字', '修改设计思路中对应的文字，使它与实际关联的数据集和规则一致。'],
     datasets: ['检查关联的数据集', '在数据范围中关联缺少的数据集，或移除已停用、不再需要的数据集。'],
-    parameters: ['绑定所需的参数', '在统一参数中绑定规则引用的参数；不需要随参数变化时，把草稿改写为固定取值。'],
+    parameters: ['绑定所需的参数', '在数据集设置的筛选条件中，把对应条件的值来源选为「参数」；不需要随参数变化时，把草稿改写为固定取值。'],
   }
   const [title, action] = guide[target]
   return { level: /已按/.test(note) ? 'confirm' : 'recommended', target, title, issue: note, action }

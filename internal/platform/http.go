@@ -620,7 +620,9 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel" || parts[3] == "script-test")
 	// 匿名基址探测不更新最近测试或目录。网络等待期间无需占用租户写锁。
 	baseProbe := len(parts) == 4 && parts[2] == "sources" && parts[3] == "test-base-url" && rq.r.Method == http.MethodPost
-	writesState := write && !scriptDesign && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !(len(parts) == 4 && parts[2] == "datasets" && (parts[3] == "preview" || parts[3] == "sql-draft") && rq.r.Method == http.MethodPost)
+	// 结构化规则的链路映射只读取配置与结果表登记。
+	ruleMapping := rq.r.Method == http.MethodPost && len(parts) == 4 && parts[2] == "structured-rules" && parts[3] == "mapping"
+	writesState := write && !scriptDesign && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !ruleMapping && !(len(parts) == 4 && parts[2] == "datasets" && (parts[3] == "preview" || parts[3] == "sql-draft") && rq.r.Method == http.MethodPost)
 	txOptions := pgx.TxOptions{}
 	if baseProbe || rulePreflight && !registryWrite || scenePreviewHistory || topicPreviewHistory {
 		txOptions.AccessMode = pgx.ReadOnly
@@ -702,6 +704,10 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		return s.studioRequest(rq, parts)
 	case "owners":
 		return s.transferContent(rq, parts)
+	case "structured-rules":
+		if len(parts) == 2 && parts[1] == "mapping" && rq.r.Method == http.MethodPost {
+			return s.structuredRuleMapping(rq)
+		}
 	case "release-state":
 		if len(parts) == 1 && rq.r.Method == http.MethodGet {
 			return body{"revision": rq.tenant.ReleaseRevision}, 200, nil

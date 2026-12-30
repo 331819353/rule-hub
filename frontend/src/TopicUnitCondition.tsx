@@ -27,7 +27,7 @@ export function TopicUnitCondition({ name, section, parameters, readOnly, change
   const op = textValue(when.op) || 'in'
 
   return <div className="field-grid" role="group" aria-label={name + '的执行条件'}>
-    <Select label="执行条件" hint={readOnly || enabled || parameters.length ? hint : hint + '当前主题没有检索参数，暂时不能设置：请先在分析单元中绑定统一参数并发布。'} disabled={readOnly || !enabled && !parameters.length} value={enabled ? op : 'always'}
+    <Select label="执行条件" hint={readOnly || enabled || parameters.length ? hint : hint + '当前主题没有检索参数，暂时不能设置：请先在分析单元的数据集设置中，为筛选条件选用参数并发布。'} disabled={readOnly || !enabled && !parameters.length} value={enabled ? op : 'always'}
       onChange={event => change(event.target.value === 'always' ? undefined
         : { parameter: parameter || textValue(parameters[0]?.name), op: event.target.value, values })}>
       <option value="always">每次都执行</option>

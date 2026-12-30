@@ -1,4 +1,4 @@
-import { FilePenLine, Sparkles, ChartNoAxesCombined, ChevronDown, RefreshCw } from 'lucide-react'
+import { FilePenLine, Sparkles, ChartNoAxesCombined, ChevronDown, Play, RefreshCw, Workflow } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import { admin, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
@@ -17,7 +17,8 @@ import { RenderLine, RuleFlows, type DatasetFlow, type FlowProgress, type FlowRu
 import { legacyAdvice, RuleAdviceCards, type AdviceTab, type DraftRequest, type RuleAdvice } from './RuleAdvice'
 import { boundDatasetIds, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { DialogHeading, Badge, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, Select, useLoad } from './ui'
+import { isStructured, RuleBuilder, RuleMappingView, structuredRules, useRuleMapping } from './RuleBuilder'
+import { ConfirmAction, DialogHeading, Badge, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, Select, useLoad } from './ui'
 
 /** A check the polisher derived from a logic rule; the platform runs it on the processed data. */
 type RuleAssertion = { id?: string; kind: string; datasetId?: string; description: string; disabled?: boolean }
@@ -577,7 +578,7 @@ function collectUnitPreviewDeclarations(config: JsonObject, catalogAssets?: Para
   ].filter(item => textValue(item.name))
 }
 
-export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, openTab, actions, saveBridge, persistPolish, canPolish, saveForPolish, autoPolish, sharedPreview, previewTarget, previewActionsTarget, previewView = 'conclusion', onPreviewStale, onChainPublished }: Omit<SceneEditProps, 'change'> & {
+export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, openTab, actions, saveBridge, persistPolish, canPolish, saveForPolish, autoPolish, sharedPreview, previewTarget, previewActionsTarget, previewView = 'conclusion', onPreviewStale, onChainPublished, openPreview, loadFieldValues }: Omit<SceneEditProps, 'change'> & {
   base: string
   change: Dispatch<SetStateAction<JsonObject>>
   savedConfig?: JsonObject
@@ -611,6 +612,10 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   onPreviewStale?: (stale: boolean) => void
   /** 编排完成并自动补发链路后通知外层刷新版本与链路状态。 */
   onChainPublished?: (chain: { version: number; unitVersion: number }) => void
+  /** 切换到效果预览视图。 */
+  openPreview?: () => void
+  /** 读取结果表某个字段的实际取值，供规则的比较值点选。 */
+  loadFieldValues?: (tableId: string, fieldId: string, signal: AbortSignal) => Promise<unknown[]>
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
   const activePolish = useRef<AbortController | undefined>(undefined)
@@ -660,11 +665,20 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     return () => controller.abort()
   }, [path, canPreview])
   const savedDraftKey = savedConfig && JSON.stringify(ruleDrafts(savedConfig))
-  const draftsEdited = savedDraftKey !== undefined && savedDraftKey !== draftKey
-  const active = [...drafts.logic, ...drafts.style].filter(rule => rule.enabled === true)
+  // 点选式配置：规则逐项点选，由平台映射为算子链路，不润色。仍有旧版自然语言草稿、且尚未改用点选式的单元沿用原流程。
+  const structured = isStructured(config) || drafts.logic.length + drafts.style.length === 0 && !config.ruleOptimization
+  const pickedRules = structuredRules(config)
+  const pickedKey = JSON.stringify([config.ruleMode, pickedRules])
+  const { mapping, error: mappingError, loading: mappingLoading } = useRuleMapping(base, csrf, config, structured && pickedRules.length > 0)
+  // 映射结果属于当前这份规则时才用来判断能否编排，避免沿用改动之前的结果。
+  const mappedRules = mapping && !mappingLoading ? mapping.rules.filter(item => item.ref).length : 0
+  const draftsEdited = structured ? savedConfig !== undefined && JSON.stringify([savedConfig.ruleMode, structuredRules(savedConfig)]) !== pickedKey
+    : savedDraftKey !== undefined && savedDraftKey !== draftKey
+  const active = structured ? pickedRules.filter(rule => rule.enabled) as unknown as JsonObject[] : [...drafts.logic, ...drafts.style].filter(rule => rule.enabled === true)
   // 设计思路决定要哪些指标：没有规则时，也可以只凭设计思路润色与编排。
   const designText = textValue(config.analysisMarkdown).trim()
-  const complete = (active.length > 0 || !!designText) && active.every(rule => textValue(rule.instruction).trim())
+  const complete = structured ? mappedRules > 0 && !mapping?.issues.length
+    : (active.length > 0 || !!designText) && active.every(rule => textValue(rule.instruction).trim())
   // A stored polish only describes the rules it was generated from. Once the form
   // changes, the old answer is stale and the rules wait for the next save.
   const settledScope = (() => {
@@ -689,7 +703,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const steps = optimization ? [...optimization.logicCards, ...optimization.styleCards] : []
   const datasets = sceneDatasets(config, tables)
   const datasetNames = sceneDatasetNames(datasets, tables)
-  const missingScope = [...drafts.logic, ...drafts.style].some(rule => {
+  const missingScope = !structured && [...drafts.logic, ...drafts.style].some(rule => {
     const scope = rule as RuleDatasetScope
     return [...boundDatasetIds(scope), ...scope.excludedDatasetIds ?? []].some(id => !datasetNames.has(id))
   })
@@ -716,7 +730,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   // A polish result, when there is one, is what the preview runs. Without one
   // the stored drafts are previewed as written. A running polish is awaited.
   // 没有规则的单元须先润色整理出指标需求，否则没有可编排的内容。
-  const needsPolish = !active.length && !optimization
+  const needsPolish = !structured && !active.length && !optimization
   const storedDrafts = canPreview && complete && !needsPolish && !missingScope && !draftsEdited && draftRevision > 0
   const previewDeclarations = useMemo(() => collectUnitPreviewDeclarations(config, assets?.data), [config, assets?.data])
   const parsedPreviewParams = useMemo(() => makeParams(previewDeclarations, previewParamValues, arrayValue<JsonObject>(config.parameterConstraints)), [previewDeclarations, previewParamValues, config.parameterConstraints])
@@ -724,6 +738,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     ...(parsedPreviewParams.params && Object.keys(parsedPreviewParams.params).length > 0 ? { params: parsedPreviewParams.params } : {}),
   }
   const previewInput = !storedDrafts || polishing || Boolean(parsedPreviewParams.error) ? undefined
+    // 点选式规则以保存的配置为准，服务端按规则映射链路，请求中不带草稿与润色。
+    : structured ? JSON.stringify({ draftRevision, drafts: { logic: [], style: [] }, useDrafts: true, ...extraPreviewFields })
     : optimization ? JSON.stringify({ draftRevision, drafts, optimization, ...extraPreviewFields })
     : JSON.stringify({ draftRevision, drafts, useDrafts: true, ...extraPreviewFields })
   const [draftRequest, setDraftRequest] = useState<DraftRequest>()
@@ -804,7 +820,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   useEffect(() => () => activePolish.current?.abort(), [path])
 
   // 打开页面时接回仍在进行的润色；刚创建并准备自动润色的单元除外。
-  const attachPolish = useEffectEvent(() => { if (!autoPolish && !readOnly) void polish(draftRevision, false, true) })
+  const attachPolish = useEffectEvent(() => { if (!autoPolish && !readOnly && !structured) void polish(draftRevision, false, true) })
   useEffect(() => { if (canPreview) attachPolish() }, [path, canPreview])
 
   /** “生成润色”：有未保存的改动时先保存，再按保存后的修订润色。 */
@@ -820,13 +836,40 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     await polish(revision, !!optimization)
   }
 
-  // 新建后跳转过来的页面：自动继续刚才点下的润色，只执行一次。
+  /** 按指定修订运行点选式规则：切到效果预览并开始编排。规则以保存的配置为准，请求中不带草稿。 */
+  const startRun = useEffectEvent((revision: number) => {
+    openPreview?.()
+    setPreviewOpen(true)
+    setPreviewRun({ id: nextPreviewRunId.current++, refresh: Boolean(previewHistory),
+      input: JSON.stringify({ draftRevision: revision, drafts: { logic: [], style: [] }, useDrafts: true, ...extraPreviewFields }) })
+  })
+
+  /**
+   * 「运行规则」：一步看到结果。有未保存的改动先保存；尚未创建的单元先创建（没有填写名称时按数据集取一个），
+   * 创建后页面跳转到正式地址，由 autoPolish 在新页面继续运行。
+   */
+  async function runRules() {
+    let revision = draftRevision
+    if (needsSave) {
+      if (!saveForPolish) return
+      const current = ruleSnapshot.current
+      const named = textValue(current.name).trim() ? current
+        : { ...current, name: (datasetNames.get(pickedRules.find(rule => rule.enabled)?.datasetId ?? '') ?? '').replace(/^数据集 \d+ · /, '').slice(0, 30) + ' 规则分析' }
+      const saved = await saveForPolish({ ...named, ruleMode: 'structured' }).catch(() => undefined)
+      if (!saved?.draftRevision) return
+      revision = saved.draftRevision
+    }
+    startRun(revision)
+  }
+
+  // 新建后跳转过来的页面：自动继续刚才点下的润色或运行，只执行一次。
   const autoPolished = useRef(false)
   useEffect(() => {
     if (!autoPolish || autoPolished.current || !canPreview || draftRevision === 0) return
     autoPolished.current = true
-    void polish(draftRevision, false)
-  }, [autoPolish, canPreview, draftRevision, polish])
+    if (structured) startRun(draftRevision)
+    else void polish(draftRevision, false)
+  }, [autoPolish, canPreview, draftRevision, polish, structured])
 
   // Saving goes through the flow so a polish result that still matches the
   // stored rules is kept with them, and one that no longer does is dropped.
@@ -850,7 +893,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {canPreview && <ChainButton items={report?.processedDatasets ?? []} verification={report?.verification} rules={optimization ? chainRules(optimization) : undefined} datasetNames={datasetNames} design={previewHistory?.data.processingDesign} title={report?.title?.replace(/<[^>]+>/g, '') || '分析单元'} running={previewRunning} />}
         {!readOnly && canPreview && <Button primary={!previewHistory} className="compact-button" busy={previewRunning}
           disabled={!previewInput || previewRunning || !datasets.some(dataset => dataset.tableId)}
-          tooltip={draftsEdited || stalePolish || draftRevision === 0 ? draftRevision === 0 ? '创建分析单元后可编排' : '草稿正在自动保存，保存后可编排' : !complete ? active.length ? '请先补全已启用的规则草稿' : '请先填写规则草稿，或在设计思路中写明需要的指标' : needsPolish ? '请先生成润色，整理设计思路要求的指标' : undefined}
+          tooltip={draftsEdited || stalePolish || draftRevision === 0 ? draftRevision === 0 ? '创建分析单元后可编排' : '草稿正在自动保存，保存后可编排'
+            : !complete ? structured ? active.length ? '请先修正无法映射的规则' : '请先添加并启用规则'
+              : active.length ? '请先补全已启用的规则草稿' : '请先填写规则草稿，或在设计思路中写明需要的指标' : needsPolish ? '请先生成润色，整理设计思路要求的指标' : undefined}
           onClick={() => {
             if (!previewInput) return
             setPreviewOpen(true)
@@ -891,7 +936,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               : missingScope && !keepResults ? <Empty>请先修正规则草稿引用的数据集。</Empty>
               : !previewInput && !keepResults && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
               : !previewInput && !keepResults && polishing ? <Loading label="正在润色规则，完成后可编排" />
-              : !previewInput && !keepResults ? <Empty>{!active.length && !designText ? '添加规则，或在设计思路中写明需要的指标后可预览结论。'
+              : !previewInput && !keepResults ? <Empty>{structured && !active.length ? '添加并启用规则后可预览结论。'
+                : structured && !complete ? '请先修正无法映射的规则。'
+                : !active.length && !designText ? '添加规则，或在设计思路中写明需要的指标后可预览结论。'
                 : !complete ? '请先补全已启用的规则草稿。'
                 : needsPolish ? '请先点击「生成润色」，整理设计思路要求的指标。'
                 : draftsEdited || stalePolish || draftRevision === 0 ? draftRevision === 0 ? '创建分析单元后可预览结论。' : '草稿正在自动保存，保存后可预览结论。'
@@ -914,6 +961,36 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         </div>
   </>
 
+  // 点选式配置：规则卡片与链路映射卡片取代草稿与润色；效果预览沿用同一套面板。
+  if (structured) return <div className="rule-flow">
+    <Card icon={FilePenLine} title="规则配置" actions={<>
+      {actions}
+      {/* 一步看到结果：保存（或创建）后切到效果预览并运行，不需要另外找预览与编排的入口。 */}
+      {!readOnly && (canPreview || !!canPolish && !!saveForPolish) && <Button primary className="compact-button" busy={previewRunning}
+        disabled={!complete || previewRunning || Boolean(parsedPreviewParams.error)}
+        tooltip={!active.length ? '请先添加并启用规则' : mappingLoading ? '正在检查规则' : !complete ? '请先补全标出问题的规则' : needsSave ? '将先保存再运行' : undefined}
+        onClick={() => void runRules()}>{!previewRunning && <Play size={16} aria-hidden="true" />}{previewRunning ? '正在运行…' : '运行规则'}</Button>}
+    </>}>
+      <RuleBuilder config={config} readOnly={!!readOnly} tables={tables} mapping={mapping} openDataScope={openTab && (() => openTab('scope'))} loadFieldValues={loadFieldValues}
+        change={next => change({ ...next, ruleMode: 'structured' })} />
+    </Card>
+    <div className="rule-flow-results" data-has-results="false" data-preview-collapsed={sharedPreview || !previewOpen}>
+      <Card icon={Workflow} title="算子链路映射" className="rule-flow-optimized"
+        help={'规则保存后由平台自动映射为算子链路，不需要润色。\n这里实时显示当前规则映射出的加工步骤；点击「开始编排」后，平台按这些步骤在全量数据上计算并生成结论。'}
+        status={mappingLoading && pickedRules.length > 0 ? <Badge tone="processing">映射中</Badge> : undefined}>
+        <RuleMappingView mapping={mapping} loading={mappingLoading} error={mappingError} count={pickedRules.filter(rule => rule.enabled).length}
+          title={textValue(config.name) || '分析单元'} />
+      </Card>
+      {!sharedPreview && <Card icon={ChartNoAxesCombined} title="效果预览" help={previewHelp} status={previewStale && <Badge tone="warning">待更新</Badge>} className="rule-flow-preview" actions={previewActions}>
+        {previewBody}
+      </Card>}
+    </div>
+    {sharedPreview && previewActionsTarget && createPortal(previewActions, previewActionsTarget)}
+    {sharedPreview && previewTarget && createPortal(<div className="rule-flow-preview rule-shared-preview">
+      {previewBody}
+    </div>, previewTarget)}
+  </div>
+
   return <div className="rule-flow">
     <Card icon={FilePenLine} title="规则草稿" help={readOnly ? undefined : draftWritingHelp} actions={<>
       {!readOnly && <RuleDraftReuse base={base} path={path} config={config} change={change} empty={!drafts.logic.length && !drafts.style.length} />}
@@ -923,6 +1000,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         <SceneAgentRules {...ruleProps} style={false} />
         <SceneAgentRules {...ruleProps} style />
       </div>
+      {!readOnly && <Guidance className="spaced"><p>此分析单元使用旧版的自然语言规则，可继续使用。新的规则配置改为逐项点选指标、维度与条件，由平台直接映射为算子链路，不需要润色。</p>
+        <ConfirmAction compact title="改用点选式配置" confirmLabel="改用点选式配置" pendingLabel="正在切换…"
+          description="现有的规则草稿与润色结果将被清除，改为逐项点选配置规则；保存后生效，已发布的版本不受影响。"
+          action={async () => change(current => ({ ...current, ruleMode: 'structured', structuredRules: [], agentLogicRules: [], agentStyleRules: [], ruleOptimization: undefined }))}>
+          改用点选式配置</ConfirmAction></Guidance>}
       {missingScope ? <Guidance tone="warning" className="spaced">请在对应草稿的作用范围中清除已移除的数据集。</Guidance>
         : active.length > 0 && !complete ? <Guidance className="spaced">填写所有启用的草稿后可润色规则。</Guidance>
         : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，点击「重新润色」按新草稿生成规则。</Guidance>

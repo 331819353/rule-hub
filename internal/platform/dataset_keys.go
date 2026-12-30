@@ -358,7 +358,9 @@ func (t *keyTracker) join(detail body, resolve mcpProcessResolver) error {
 		f, _ := k["right"].(string)
 		used = append(used, f)
 	}
-	if right.keys.covered(used) {
+	if right.keys.covered(used) || slices.ContainsFunc(right.paired, func(key []string) bool {
+		return !slices.ContainsFunc(key, func(f string) bool { return !slices.Contains(used, f) })
+	}) {
 		return nil
 	}
 	return fmt.Errorf("关联字段「%s」不能保证 %s「%s」每个键只有一行，即使本次数据没有重复，以后新增数据也可能重复。%s",

@@ -101,10 +101,17 @@ func resolveUnitParameters(cfg engine.Config, assets map[string]parameterAsset, 
 	return out
 }
 
+// relativeNow 是换算相对日期所用的当前时间，测试中替换为固定时间。
+var relativeNow = time.Now
+
 // paramValue resolves a {param:…} reference: "code" gives the value itself,
 // "code.year" / "code.month" / "code.day" the parts of a date-like value.
 func paramValue(params []unitParameter, ref string) (any, error) {
 	ref = strings.TrimSpace(ref)
+	// 相对日期（本月、最近 30 天等）不是单元参数，每次执行时按当天换算，发布后的链路重放时同样如此。
+	if date, ok, err := engine.ResolveRelativeDate(ref, relativeNow()); ok {
+		return date, err
+	}
 	code, part, _ := strings.Cut(ref, ".")
 	i := slices.IndexFunc(params, func(p unitParameter) bool { return strings.EqualFold(p.Code, code) })
 	if i < 0 {

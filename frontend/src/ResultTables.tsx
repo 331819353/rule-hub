@@ -263,7 +263,7 @@ function ResultDetail({ base, root, csrf, userId, canGrant, tableId, link, navig
       </Card>
       <Card title="分析单元使用" className="secondary-span">
         <div className="fields">
-          <Guidance>授权后，可在分析单元的「数据范围」选择此结果表。</Guidance>
+          <Guidance>授权后，可在分析单元的「规则配置」中选用此结果表。</Guidance>
           <div className="actions management-link-actions">
             {link(root + '/scenes/new', '新建分析单元')}
             {link(registrationUrl(root, 'new') + '?' + new URLSearchParams({ sourceId: entry.sourceId }), '登记此连接的其他结果表')}

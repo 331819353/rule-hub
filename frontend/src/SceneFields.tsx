@@ -3,7 +3,8 @@ import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useEffe
 import { admin, arrayValue, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
 import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQueryInputs'
-import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
+import { datasetConditionParameters, inputParameterIds, parameterInputs, withInputParameters } from './DatasetParameters'
+import { formatParameterValue, type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { DatasetChips } from './DatasetChips'
@@ -188,14 +189,20 @@ function storedFilterValues(rows: FilterValueRow[], format?: QueryInputFormat): 
 
 // Keep each visible row independent while the surrounding form gets the API values
 // on every edit. A replacement draft from the server or undo supplies its own rows.
-function DatasetFilterValues({ format, values, assets, localParameters, label, readOnly, change }: {
+function DatasetFilterValues({ format, values, assets, localParameters, label, readOnly, hasParameters, change, pickParameter, children }: {
   format?: QueryInputFormat
   values: SceneDatasetAPIInputValue[]
   assets: ParameterAsset[]
   localParameters: SceneLocalParameter[]
   label: string
   readOnly: boolean
+  /** 同一入参另有参数取值时，没有固定值也是完整的配置。 */
+  hasParameters: boolean
   change: (values: SceneDatasetAPIInputValue[]) => void
+  /** 改用参数取值：values 是去掉当前项后的取值，随后由用户选择参数。 */
+  pickParameter: (values: SceneDatasetAPIInputValue[]) => void
+  /** 参数取值的各行，接在固定值之后、添加按钮之前。 */
+  children?: ReactNode
 }) {
   const [draft, setDraft] = useState<{ values: SceneDatasetAPIInputValue[]; rows: FilterValueRow[] }>()
   const rows = draft && draft.values === values ? draft.rows : values ?? []
@@ -213,7 +220,7 @@ function DatasetFilterValues({ format, values, assets, localParameters, label, r
   }
 
   return <>
-    {!rows.length && <small className="muted">尚未填写取值。</small>}
+    {!rows.length && !hasParameters && <small className="muted">尚未填写取值。</small>}
     {rows.map((row, index) => {
       const source = typeof row === 'string' ? 'fixed' : row.localParameterId !== undefined ? 'local' : row.parameterId !== undefined ? 'parameter' : 'fixed'
       const text = typeof row === 'string' ? row : row.localParameterId ?? row.parameterId ?? row.fixed ?? ''
@@ -221,16 +228,19 @@ function DatasetFilterValues({ format, values, assets, localParameters, label, r
       const local = localParameters.find(parameter => parameter.localParameterId === text)
       if (readOnly) {
         const description = source === 'local' ? '局部参数 · ' + (local ? localParameterLabel(local) : '当前参数不可用')
-          : source === 'parameter' ? '全局参数 · ' + (assets.find(asset => asset.parameterId === text)?.name ?? (text || '待选择'))
+          : source === 'parameter' ? '参数 · ' + (assets.find(asset => asset.parameterId === text)?.name ?? (text || '待选择'))
           : '固定值 · ' + (text || '（空）')
         return <small key={index}>{description}</small>
       }
       return <div className="dataset-filter-value" key={index}>
         <select aria-label={name + '取值的来源'} value={source}
-          onChange={event => replace(index, event.target.value === 'local' ? { localParameterId: localParameters[0]?.localParameterId ?? '' }
-            : event.target.value === 'parameter' ? { parameterId: '' } : '')}>
+          onChange={event => {
+            // 固定值改为参数时交给参数行选择；选定前不写入空的参数引用。
+            if (event.target.value === 'parameter') pickParameter(storedFilterValues(rows.filter((_, position) => position !== index), format))
+            else replace(index, event.target.value === 'local' ? { localParameterId: localParameters[0]?.localParameterId ?? '' } : '')
+          }}>
           <option value="fixed">固定值</option>
-          <option value="parameter">全局参数</option>
+          <option value="parameter">参数</option>
           {(localParameters.length > 0 || source === 'local') && <option value="local">局部参数</option>}
         </select>
         {source === 'local'
@@ -250,35 +260,71 @@ function DatasetFilterValues({ format, values, assets, localParameters, label, r
         <RemoveButton name={'移除' + name + '取值'} onClick={() => update(rows.filter((_, position) => position !== index))} />
       </div>
     })}
+    {children}
     {!readOnly && <div className="control-row">
       <Button onClick={() => update([...rows, ''])}>添加固定值</Button>
-      <Button onClick={() => update([...rows, { parameterId: '' }])}>添加全局参数</Button>
+      <Button onClick={() => pickParameter(storedFilterValues(rows, format))}>添加参数</Button>
       {localParameters.length > 0 && <Button onClick={() => update([...rows, { localParameterId: localParameters[0].localParameterId }])}>引用局部参数</Button>}
     </div>}
   </>
 }
 
-// Each dataset owns its filter rows. A unified binding may supply additional
-// values for the same input, so only another filter row uses up a filter choice.
-function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters, readOnly, label, change }: {
+/** 入参过滤中取值来自参数的一行：选择参数，并可填写调用方未传值时采用的取值。 */
+function InputParameterRow({ asset, parameterId, choices, value, name, readOnly, choose, setDefault, useFixed, remove }: {
+  asset?: ParameterAsset; parameterId: string; choices: ParameterAsset[]; value: string; name: string; readOnly: boolean
+  choose: (id: string) => void; setDefault?: (value: string) => void; useFixed: () => void; remove: () => void
+}) {
+  if (readOnly) return <small>参数 · {asset?.name ?? '当前参数不可用'}{value && '（未传值时使用 ' + value + '）'}</small>
+  return <div className="dataset-filter-value" data-default={setDefault ? '' : undefined}>
+    <select aria-label={name + '取值的来源'} value="parameter" onChange={useFixed}>
+      <option value="fixed">固定值</option><option value="parameter">参数</option>
+    </select>
+    <select aria-label={name + '选择的参数'} value={parameterId} onChange={event => { if (event.target.value) choose(event.target.value) }}>
+      {!parameterId && <option value="">请选择参数</option>}
+      {parameterId && !asset && <option value={parameterId}>当前参数不可用</option>}
+      {choices.map(item => <option key={item.parameterId} value={item.parameterId}>{item.name}（{item.code}）</option>)}
+    </select>
+    {setDefault && <input aria-label={name + '未传值时使用的取值'} value={value} onChange={event => setDefault(event.target.value)}
+      placeholder={asset?.default != null ? '未传值时用「' + formatParameterValue(asset.default, asset.shape) + '」' : '未传值时不过滤'} />}
+    <RemoveButton name={'移除' + name + '取值'} onClick={remove} />
+  </div>
+}
+
+/**
+ * 接口数据集的入参过滤。每个入参一组，取值可以是固定值或参数，多个值按顺序合并：固定值在前，参数在后。
+ * 固定值保存在 apiInputFilters；参数与其默认值保存在 apiInputParams，与已发布版本使用的格式一致。
+ * 旧草稿写在 apiInputFilters 中的参数仍按原位置显示。
+ */
+function DatasetAPIInputFilters({ base, config, datasets, dataset, table, assets, localParameters, readOnly, label, change }: {
   base: string
+  config: JsonObject
+  datasets: SceneDataset[]
   dataset: SceneDataset
   table: SourceTable
   assets: ParameterAssetList
   localParameters: SceneLocalParameter[]
   readOnly: boolean
   label: string
-  change: (filters: SceneDatasetAPIInputFilter[]) => void
+  change: (config: JsonObject) => void
 }) {
   const saved = useAllQueryInputs(base, table)
   const inputs = saved ?? table.queryInputs ?? []
   const filters = arrayValue<SceneDatasetAPIInputFilter>(dataset.apiInputFilters)
-  const used = new Set(filters.map(item => item.input))
+  // 已点「参数」但尚未选定是哪一个的入参，只记在页面上，选定后才写入草稿。
+  const [choosing, setChoosing] = useState<string[]>([])
+  const rows = [...new Set([...filters.map(item => item.input), ...parameterInputs(config, dataset), ...choosing])]
+  const used = new Set(rows)
   const available = inputs.filter(input => !used.has(input))
+  const stopChoosing = (input: string) => setChoosing(current => current.filter(item => item !== input))
 
-  // Keep other filters and their live editor state when one input or value changes.
-  function replace(index: number, filter: SceneDatasetAPIInputFilter) {
-    change(filters.map((item, position) => position === index ? filter : item))
+  /** 写入一个入参的固定值与参数。没有固定值时不保留空的过滤项，除非该入参还没有任何取值。 */
+  function store(input: string, values: SceneDatasetAPIInputValue[], ids: string[], { defaults, from = input, keepEmpty = false }: {
+    defaults?: Record<string, string>; from?: string; keepEmpty?: boolean } = {}) {
+    const entry = values.length || keepEmpty ? [{ input, values }] : []
+    const exists = filters.some(item => item.input === from)
+    const next = exists ? filters.flatMap(item => item.input === from ? entry : [item]) : [...filters, ...entry]
+    const stored = dataset.apiInputParams?.find(item => item.input === from)?.defaults ?? {}
+    change(withInputParameters(config, datasets, dataset, input, ids, defaults ?? stored, from, { filter: undefined, apiInputFilters: next.length ? next : undefined }))
   }
 
   return <section className="fields" aria-label={label + '的入参过滤'}>
@@ -286,42 +332,68 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
       此数据集使用接口数据源，已保存的筛选条件不会生效。请移除筛选条件，改在下方配置入参过滤。
     </Guidance>}
     <div className="inline-heading">
-      <h4>入参过滤<HelpTip label="入参过滤说明" text="固定值和全局参数可按顺序混用。文本和数组可用英文逗号分隔。JSON 请填写完整对象或数组。" /></h4>
+      <h4>入参过滤<HelpTip label="入参过滤说明" text={'取值可以是固定值，也可以是参数；选参数时由调用方传入。\n参数右侧可填写调用方未传值时采用的取值；留空则用参数自身的默认值，两者都没有时不传此入参。\n同一入参有多个取值时，固定值在前，参数依次接在后面。文本和数组可用英文逗号分隔，JSON 请填写完整对象或数组。'} /></h4>
       {!readOnly && !!available.length && <AddButton
-        onClick={() => change([...filters, { input: available[0], values: [{ fixed: '' }] }])}>添加入参过滤</AddButton>}
+        onClick={() => store(available[0], [{ fixed: '' }], [])}>添加入参过滤</AddButton>}
     </div>
-    {!inputs.length && !filters.length
+    {!inputs.length && !rows.length
       ? saved === null ? <Loading label="正在读取数据源入参" />
         : <Guidance>请先在数据源的固定查询参数中补充可过滤的入参。</Guidance>
-      : !filters.length && <Empty>还没有入参过滤。</Empty>}
-    {filters.length > 0 && <>
+      : !rows.length && <Empty>还没有入参过滤。</Empty>}
+    {rows.length > 0 && <>
       {assets.loading && <Loading label="正在读取参数列表" />}
       {assets.error != null && <div><strong>参数列表加载失败</strong><ErrorNotice error={assets.error} retry={assets.reload} /></div>}
-      {!readOnly && assets.data?.length === 0 && <div className="control-row">
-        <span className="muted">当前没有可选全局参数。可在<a href={withBase(base + '/parameter-assets')} target="_blank" rel="noreferrer">参数管理</a>中创建后刷新列表。</span>
-        <Button onClick={assets.reload}>刷新参数列表</Button>
-      </div>}
+      {!readOnly && assets.data?.length === 0 && <span className="muted">还没有可选的参数，可点击右上方「参数管理」新增。</span>}
     </>}
-    {filters.map((item, index) => {
+    {rows.map((input, index) => {
       const rowLabel = '过滤项 ' + (index + 1)
-      return <div className="fields dataset-input-filter" key={item.input} role="group" aria-label={rowLabel}>
+      const values = filters.find(item => item.input === input)?.values ?? noInputValues
+      const ids = inputParameterIds(config, dataset, input)
+      const defaults = dataset.apiInputParams?.find(item => item.input === input)?.defaults ?? {}
+      const picking = choosing.includes(input)
+      const taken = new Set([...ids, ...values.map(value => value.parameterId)])
+      const choices = (current?: string) => (assets.data ?? []).filter(asset => asset.parameterId === current || !taken.has(asset.parameterId))
+      return <div className="fields dataset-input-filter" key={input} role="group" aria-label={rowLabel}>
         <div className="control-row dataset-filter-heading">
-          <Select label={rowLabel + '的入参'} value={item.input} disabled={readOnly}
-            onChange={event => replace(index, { ...item, input: event.target.value })}>
-            {!inputs.includes(item.input) && <option value={item.input}>{queryInputLabel(item.input)}（已不可用）</option>}
-            {inputs.map(input => <option value={input} key={input} disabled={input !== item.input && used.has(input)}>
-              {queryInputLabel(input)}
+          <Select label={rowLabel + '的入参'} value={input} disabled={readOnly}
+            onChange={event => {
+              const next = event.target.value
+              setChoosing(current => current.map(item => item === input ? next : item))
+              if (values.length || ids.length) store(next, values, ids, { from: input })
+            }}>
+            {!inputs.includes(input) && <option value={input}>{queryInputLabel(input)}（已不可用）</option>}
+            {inputs.map(item => <option value={item} key={item} disabled={item !== input && used.has(item)}>
+              {queryInputLabel(item)}
             </option>)}
           </Select>
-          {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => change(filters.filter((_, position) => position !== index))} />}
+          {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => { stopChoosing(input); store(input, [], []) }} />}
         </div>
-        <small className="muted">{inputFormatHint(table.queryInputFormats?.[item.input])}</small>
-        <DatasetFilterValues format={table.queryInputFormats?.[item.input]} values={item.values} assets={assets.data ?? []} localParameters={localParameters} label={rowLabel} readOnly={readOnly}
-          change={values => replace(index, { ...item, values })} />
+        <small className="muted">{inputFormatHint(table.queryInputFormats?.[input])}</small>
+        <DatasetFilterValues format={table.queryInputFormats?.[input]} values={values} assets={assets.data ?? []} localParameters={localParameters} label={rowLabel} readOnly={readOnly}
+          hasParameters={ids.length > 0 || picking}
+          change={next => store(input, next, ids, { keepEmpty: !ids.length && !picking })}
+          pickParameter={next => {
+            setChoosing(current => current.includes(input) ? current : [...current, input])
+            if (next.length !== values.length) store(input, next, ids)
+          }}>
+        {ids.map((id, position) => <InputParameterRow key={id} parameterId={id} asset={assets.data?.find(asset => asset.parameterId === id)}
+          choices={choices(id)} value={defaults[id] ?? ''} name={rowLabel + ' 第 ' + (values.length + position + 1) + ' 个'} readOnly={readOnly}
+          choose={next => store(input, values, ids.map(item => item === id ? next : item))}
+          setDefault={value => store(input, values, ids, { defaults: { ...defaults, [id]: value.trim() } })}
+          useFixed={() => store(input, [...values, { fixed: '' }], ids.filter(item => item !== id))}
+          remove={() => store(input, values, ids.filter(item => item !== id), { keepEmpty: !values.length && ids.length === 1 })} />)}
+        {picking && !readOnly && <InputParameterRow parameterId="" choices={choices()} value="" name={rowLabel + ' 新增'} readOnly={false}
+          choose={id => { stopChoosing(input); store(input, values, [...ids, id]) }}
+          useFixed={() => { stopChoosing(input); store(input, [...values, { fixed: '' }], ids) }}
+          remove={() => { stopChoosing(input); if (!values.length && !ids.length) store(input, [], []) }} />}
+        </DatasetFilterValues>
       </div>
     })}
   </section>
 }
+
+/** 没有固定值的入参共用同一个空列表，避免每次渲染都被当作外部改动而重置输入中的内容。 */
+const noInputValues: SceneDatasetAPIInputValue[] = []
 
 /**
  * 直接从数据集目录选择数据集，无需先选数据源。
@@ -361,12 +433,13 @@ function DatasetTargetField({ dataset, tables, table, readOnly, patch }: {
 }
 
 // Render each dataset with the filter editor appropriate for its dataset source.
-export function SceneDatasets({ config, change, readOnly, tableResult, assets, base, csrf, loadFieldValues }: SceneEditProps & {
+export function SceneDatasets({ config, change, readOnly, tableResult, assets, base, loadFieldValues, manager }: SceneEditProps & {
   tableResult: { data?: SourceTable[]; loading: boolean; error?: unknown; reload: () => void }
   assets: ParameterAssetList
   base: string
-  csrf?: string
   loadFieldValues?: DatasetValueLoader
+  /** 参数管理入口。新增或修改参数后，本页可选的参数随即刷新。 */
+  manager?: ReactNode
 }) {
   const tables = tableResult.data ?? []
   const datasets = sceneDatasets(config, tables)
@@ -427,7 +500,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   }
 
   return <>
-    <Card icon={Database} title="数据范围" help={datasets.length > 0 ? '别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。' : undefined} actions={!readOnly && <>
+    <Card icon={Database} title="数据集设置" help={datasets.length > 0 ? '别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。' : undefined} actions={!readOnly && <>
+      {datasets.length > 0 && manager}
       {selectable.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
     </>}>
     <div className="fields">
@@ -469,7 +543,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         </div>
       </dialog>}
       {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>{readOnly ? '未配置数据集。'
-        : selectable.length ? '点击「批量选择数据集」选取数据。'
+        : selectable.length ? '数据集会在「规则配置」中随规则自动加入；也可以点击「批量选择数据集」直接选取。'
         : '暂无可用数据集，请先在数据集目录中新建。'}</Empty>
         : <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, index) => {
         const table = tables.find(item => item.tableId === dataset.tableId && (!dataset.sourceId || item.sourceId === dataset.sourceId))
@@ -486,7 +560,12 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         const patchTarget = (fields: Partial<SceneDataset>) => patch('tableId' in fields && fields.tableId !== dataset.tableId
           ? { ...fields, uniqueKey: undefined, ...(tables.some(item => item.name === alias) ? { name: undefined } : {}) } : fields)
         const misleading = !!table && !!alias && alias !== table.name && tables.some(item => item.tableId !== table.tableId && item.name === alias)
-        return <section className="editor-item" data-wide={Boolean(dataset.filter) || undefined} key={dataset.datasetId}>
+        // 参数条件与固定条件分两处保存，这里一次写入，条件切换取值方式时草稿始终完整。
+        const parameters = datasetConditionParameters({ base, config, dataset, table, assets: assets.data ?? [], readOnly,
+          legacy: legacy || !Array.isArray(config.datasets),
+          commit: (filter, unifiedParameterBindings) => change(withSceneDatasets({ ...config, unifiedParameterBindings },
+            datasets.map((item, position) => position === index ? { ...item, filter } : item))) })
+        return <section className="editor-item" data-wide={Boolean(dataset.filter) || parameters.items.length > 0 || undefined} key={dataset.datasetId}>
           <div className="inline-heading"><h3>{name}{alias && <small className="subline">{alias}</small>}</h3>{!readOnly && <RemoveButton name={'移除' + name} onClick={() => update(datasets.filter((_, position) => position !== index))} />}</div>
           <TextInput label={name + '的别名'} value={dataset.name ?? ''} maxLength={maxDatasetAliasLength} placeholder={table?.name || '例如：工单明细'} readOnly={readOnly}
             hint={'留空时使用数据集原名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
@@ -497,10 +576,10 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
           {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
           {!!table?.fields?.length && <DatasetUniqueKey label={name} fields={table.fields} value={dataset.uniqueKey ?? []} readOnly={readOnly}
             change={uniqueKey => patch({ uniqueKey: uniqueKey.length ? uniqueKey : undefined })} />}
-          {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
-            change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
-            : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
-            {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} localParameters={localParameters} readOnly={readOnly} change={filter => patch({ filter })} />}
+          {apiTable && table ? <DatasetAPIInputFilters base={base} config={config} datasets={datasets} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
+            change={change} />
+            : (Boolean(dataset.filter) || !!table?.fields?.length || parameters.items.length > 0) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
+            {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} parameters={parameters} localParameters={localParameters} readOnly={readOnly} change={filter => patch({ filter })} />}
         </section>
       })}</div>}
     </div>

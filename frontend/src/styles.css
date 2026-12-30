@@ -236,7 +236,9 @@ select:not([multiple], [size]) {
   background-position: right 10px center;
   white-space: nowrap;
   text-overflow: ellipsis;
-  overflow: hidden;
+  /* 选项名称较长时在箭头之前截断，不与箭头重叠。 */
+  overflow: clip;
+  overflow-clip-margin: content-box;
 }
 .select-control { position: relative; display: block; min-width: 0; }
 .select-control > select:not([multiple], [size]) { background-image: none; padding-inline-end: calc(var(--control-padding) + 28px); }
@@ -298,6 +300,8 @@ select:not([multiple], [size]) {
 .choice-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--choice-min, 12rem)), 1fr));
+  /* 列高跟随内容。放进限高滚动区时，自动列高会被压到选项的最小高度，换行的文字会溢出并叠到下一行。 */
+  grid-auto-rows: max-content;
   align-items: stretch;
   gap: var(--space-2);
   min-width: 0;

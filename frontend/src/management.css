@@ -368,7 +368,7 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
 .release-groups p { margin: 0; overflow-wrap: anywhere; }
 .release-groups .choice-grid { --choice-min: 14rem; }
 /* 可发布的数据集较多时在清单内滚动，已选内容仍在视野内。行高按内容计算，避免受高度上限压缩而使文字溢出。 */
-.release-dataset-choices { --choice-min: 17rem; grid-auto-rows: max-content; max-block-size: 16rem; overflow-y: auto; padding: 2px; }
+.release-dataset-choices { --choice-min: 17rem; max-block-size: 16rem; overflow-y: auto; padding: 2px; }
 .release-datasets { display: grid; gap: var(--space-3); min-width: 0; }
 .release-dataset { min-width: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); }
 .release-dataset > summary { display: flex; align-items: center; gap: var(--space-2); }

@@ -15,6 +15,7 @@
 @keyframes slide-in { from { opacity: 0; translate: -8px 0; } }
 @keyframes badge-change { 0% { opacity: 0; scale: .8; } 60% { scale: 1.08; } }
 @keyframes menu-open { from { opacity: 0; scale: .96; translate: 0 -6px; } }
+@keyframes pop-in { from { opacity: 0; scale: .96; } }
 @keyframes draw-ring { from { stroke-dasharray: 0 100; } }
 [data-still]::before, [data-still]::after { transition: none !important; }
 .animated-number { position: relative; display: inline-block; white-space: nowrap; }
@@ -88,6 +89,34 @@
     overflow-clip-margin: 5px;
   }
   details:not(.account)[open]::details-content { block-size: auto; }
+  /* 规则编辑：模板卡片依次浮起，图标在悬停时放大；展开的表单各步依次出现；新加的条件、类别与指标弹出一次。 */
+  .rule-gallery li { animation: rise var(--motion-medium) var(--ease-out) backwards; animation-delay: calc(sibling-index() * 28ms); }
+  .rule-template { transition: translate var(--motion-normal) var(--ease-out), border-color var(--motion-fast), box-shadow var(--motion-normal); }
+  .rule-template::before { transition: opacity var(--motion-medium); }
+  .rule-template:hover { translate: 0 -3px; }
+  .rule-template:active { translate: 0; scale: .985; transition-duration: var(--motion-instant); }
+  .rule-template .rule-template-icon { transition: scale var(--motion-medium) var(--ease-spring), background-color var(--motion-fast), color var(--motion-fast); }
+  .rule-template:is(:hover, :focus-visible) .rule-template-icon { scale: 1.18; background: var(--accent); color: #fff; }
+  .rule-form > * { animation: rise var(--motion-medium) var(--ease-out) backwards; animation-delay: calc((sibling-index() - 1) * 28ms); --rise: 6px; }
+  .rule-summary { animation: appear var(--motion-normal) var(--ease-out); }
+  .rule-case, .rule-bracket, .rule-clause, .rule-token-chip, .rule-metric-editor, .rule-subsection, .rule-term-slot > .rule-term > * { animation: pop-in var(--motion-normal) var(--ease-out); }
+  .rule-joiner { animation: badge-change var(--motion-medium) var(--ease-spring); transition: background-color var(--motion-fast); }
+  .rule-token, .rule-token-input, .rule-add-inline, .rule-value-choices button { transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast), scale var(--motion-fast) var(--ease-out); }
+  :is(.rule-add-inline, .rule-joiner, .rule-value-choices button):active:not(:disabled) { scale: .94; }
+  .rule-inline-remove > svg { transition: rotate var(--motion-normal) var(--ease-out); }
+  .rule-inline-remove:hover > svg { rotate: 90deg; }
+  @supports (appearance: base-select) {
+    .rule-token select::picker-icon { transition: rotate var(--motion-normal) var(--ease-out); }
+    /* 全站菜单已有浮起动画，胶囊改用展开与收起都有的过渡，两者不叠加。 */
+    .rule-token select::picker(select), .rule-token select::picker(select):popover-open { animation: none; }
+    .rule-token select::picker(select) {
+      opacity: 0; scale: .97; translate: 0 -6px; transform-origin: top left;
+      transition: opacity var(--motion-fast), scale var(--motion-normal) var(--ease-out), translate var(--motion-normal) var(--ease-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete;
+    }
+    .rule-token select:open::picker(select) { opacity: 1; scale: 1; translate: 0 0; }
+    @starting-style { .rule-token select:open::picker(select) { opacity: 0; scale: .97; translate: 0 -6px; } }
+    .rule-token option { transition: background-color var(--motion-fast), color var(--motion-fast); }
+  }
   .agent-progress { animation: rise var(--motion-medium) var(--ease-out); }
   /* 停留 2.2 秒后用 0.4 秒收起，合计与 PiAgentActivity.tsx 的 finishedMillis 一致。 */
   .agent-progress[data-state="done"] { interpolate-size: allow-keywords; overflow: clip; animation: agent-leave 400ms var(--ease-standard) 2200ms forwards; }

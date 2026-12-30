@@ -138,7 +138,7 @@ func incompleteMessage(names string) string {
 }
 
 // shareField 只限定明确表达份额的派生字段；一般金额换算、平均值等沿用原有规则。
-var shareField = regexp.MustCompile(`(?i)占比|份额|比重|(?:^|_)share(?:$|_)`)
+var shareField = regexp.MustCompile(`(?i)占比|占(?:同期)?全部的比例|份额|比重|(?:^|_)share(?:$|_)`)
 var businessNumber = regexp.MustCompile(`[0-9]+(?:\.[0-9]+)?`)
 
 // fixedDenominator 复用表达式树识别除法或 pct 的字面量分母，包括 round 内的嵌套调用。

@@ -22,6 +22,10 @@ func (s *Server) prepareSceneConfig(t *tenantState, raw json.RawMessage) (json.R
 	if err != nil {
 		return nil, err
 	}
+	// 结构化配置的规则草稿由平台按结构化规则生成。
+	if prepared, err = s.withStructuredDrafts(t, prepared); err != nil {
+		return nil, err
+	}
 	var document map[string]json.RawMessage
 	if err := json.Unmarshal(prepared, &document); err != nil {
 		return nil, err
@@ -271,6 +275,7 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 			}
 			issues = append(issues, s.datasetAPIInputIssues(rq, dataset, binding, i)...)
 		}
+		issues = append(issues, s.structuredRuleIssues(rq.tenant, cfg)...)
 	}
 	if len(issues) == 0 {
 		return s.validateUnitParameterBindings(rq, cfg)

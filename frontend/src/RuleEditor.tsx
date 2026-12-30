@@ -55,7 +55,18 @@ type ConditionContext = {
   localParameters?: SceneLocalParameter[]
   loadFieldValues?: FieldValueLoader
 }
-type ConditionProps = ConditionContext & { value: unknown; connectorType?: string; change: (value: JsonObject | undefined) => void }
+/**
+ * 参数作为条件取值时由调用方提供的能力。参数条件单独保存，与 value 中的条件同时满足（AND）。
+ * choices 给出某字段可选的参数；add 把一条条件改为参数取值，rest 是去掉该条后剩余的条件；items 是已有的参数条件。
+ */
+export type ConditionParameters = {
+  choices: (field?: Field) => { value: string; label: string }[]
+  add: (condition: JsonObject, parameterId: string, rest: JsonObject | undefined) => void
+  items: { key: string; field?: Field; operator: string; parameter?: string; editor: ReactNode; remove: () => void }[]
+}
+/** 单条条件选用参数的方式。pick 为空表示所在位置不能使用参数（分组内，或条件之间为 OR）。 */
+type LeafParameters = { choices: ConditionParameters['choices']; pick?: (parameterId: string) => void }
+type ConditionProps = ConditionContext & { parameters?: ConditionParameters; value: unknown; connectorType?: string; change: (value: JsonObject | undefined) => void }
 type GroupMode = 'all' | 'any'
 const groupConnectors = { all: 'AND', any: 'OR' }
 type ValueSource = 'fieldValue' | 'fixedValue'
@@ -121,7 +132,7 @@ function sqlLiteral(value: unknown, type?: string, connectorType?: string): stri
   }
 }
 
-function ConditionPreview({ value, fields, bindings, localParameters, connectorType }: Pick<ConditionProps, 'value' | 'fields' | 'bindings' | 'localParameters' | 'connectorType'>) {
+function ConditionPreview({ value, fields, bindings, localParameters, connectorType, parameters }: Pick<ConditionProps, 'value' | 'fields' | 'bindings' | 'localParameters' | 'connectorType' | 'parameters'>) {
   const fieldsById = new Map(fields.map(field => [field.fieldId, field]))
   const quote = connectorType === 'mysql' || connectorType === 'starrocks' ? '`' : '"'
   let incomplete = false
@@ -170,7 +181,11 @@ function ConditionPreview({ value, fields, bindings, localParameters, connectorT
     return prefix + ' ' + (sqlLiteral(literal, field?.type, connectorType) ?? pending())
   }
 
-  const statement = 'WHERE ' + expression(objectValue(value), 0)
+  // 参数条件与其余条件同时满足，依次接在后面，以「:参数编码」表示调用时传入的取值。
+  const statement = 'WHERE ' + [...(value != null ? [expression(objectValue(value), 0)] : []), ...(parameters?.items ?? []).map(item => {
+    const name = item.parameter ? ':' + item.parameter : pending()
+    return identifier(item.field) + ' ' + item.operator + ' ' + (item.operator.endsWith('IN') ? '(' + name + ')' : name)
+  })].join('\n  AND ')
   return <section className="condition-preview">
     <h4>条件语句预览</h4>
     <pre tabIndex={0} aria-label="SQL 风格条件语句"><code>{statement}</code></pre>
@@ -178,26 +193,55 @@ function ConditionPreview({ value, fields, bindings, localParameters, connectorT
   </section>
 }
 
-export function ConditionEditor({ value, change, connectorType, ...context }: ConditionProps) {
+/** 在筛选条件末尾追加一条，且与原有条件同时满足；原条件之间为 OR 时先归为一组。 */
+export function appendCondition(value: unknown, condition: JsonObject): JsonObject {
+  if (value == null) return condition
+  const config = objectValue(value)
+  const group = groupOperator(config)
+  return { all: [...(group === 'all' ? arrayValue<JsonObject>(config.all) : [config]), condition] }
+}
+
+/** 筛选条件编辑器：上方是固定值、字段等条件，随后是取值来自参数的条件（调用方提供 parameters 时）。 */
+export function ConditionEditor({ value, change, connectorType, parameters, ...context }: ConditionProps) {
   const config = objectValue(value)
   const group = groupOperator(config)
   const mode = group ?? 'all'
   const rows = group ? arrayValue<JsonObject>(config[group]) : value ? [config] : []
 
-  function update(next: JsonObject[]) {
-    if (!next.length) return change(undefined)
-    change(group || next.length > 1 || groupOperator(next[0]) ? { [mode]: next } : next[0])
+  /** 由条件列表还原保存的结构：空列表为不筛选，单条直接保存，多条按当前关系成组。 */
+  function compose(next: JsonObject[]): JsonObject | undefined {
+    if (!next.length) return undefined
+    return group || next.length > 1 || groupOperator(next[0]) ? { [mode]: next } : next[0]
   }
+  const update = (next: JsonObject[]) => change(compose(next))
+  const items = parameters?.items ?? []
 
   return <section className="condition-builder" aria-label="筛选条件">
     <div className="condition-builder-header">
-      <h4>筛选条件<HelpTip label="筛选条件说明" text="分组相当于括号。同一层的条件共用一个连接词。" /></h4>
+      <h4>筛选条件<HelpTip label="筛选条件说明" text={'分组相当于括号。同一层的条件共用一个连接词。' + (parameters ? '\n值来源可选「参数」，调用时传入取值；参数条件与其他条件须同时满足。' : '')} /></h4>
     </div>
     <ConditionRows {...context} rows={rows} mode={mode} change={update}
-      changeMode={next => change({ [next]: rows })} />
-    {!rows.length && (context.readOnly || !context.fields.length) && <p className="condition-empty muted">{context.readOnly
+      changeMode={next => change({ [next]: rows })}
+      parameters={parameters && { choices: parameters.choices,
+        pick: mode === 'all' || rows.length < 2
+          ? (index, parameterId) => parameters.add(rows[index], parameterId, compose(rows.filter((_, position) => position !== index))) : undefined }}
+      extra={items.map((item, index) => {
+        const label = '条件 ' + (rows.length + index + 1)
+        return <Fragment key={item.key}>
+          {rows.length + index > 0 && <div className="condition-connector"><span className="condition-connector-label">AND</span></div>}
+          <div className="condition-row" role="group" aria-label={label}>
+            <div className="condition-row-header"><h4>{label}</h4>
+              {!context.readOnly && <div className="condition-row-actions">
+                <Button className="icon-button" aria-label={'移除' + label} title={'移除' + label} onClick={item.remove}><Trash2 size={15} aria-hidden="true" /></Button>
+              </div>}
+            </div>
+            {item.editor}
+          </div>
+        </Fragment>
+      })} />
+    {!rows.length && !items.length && (context.readOnly || !context.fields.length) && <p className="condition-empty muted">{context.readOnly
       ? '没有已配置的筛选条件。' : '选择包含字段的结果表后可添加筛选条件。'}</p>}
-    {value != null && <ConditionPreview value={value} fields={context.fields} bindings={context.bindings} localParameters={context.localParameters} connectorType={connectorType} />}
+    {(value != null || items.length > 0) && <ConditionPreview value={value} parameters={parameters} fields={context.fields} bindings={context.bindings} localParameters={context.localParameters} connectorType={connectorType} />}
   </section>
 }
 
@@ -212,12 +256,15 @@ function ConditionJoin({ label, value, disabled, onChange }: {
   </div>
 }
 
-function ConditionRows({ rows, mode, change, changeMode, nested = false, ...context }: ConditionContext & {
+function ConditionRows({ rows, mode, change, changeMode, nested = false, parameters, extra, ...context }: ConditionContext & {
   rows: JsonObject[]
   mode: GroupMode
   change: (rows: JsonObject[]) => void
   changeMode: (mode: GroupMode) => void
   nested?: boolean
+  parameters?: { choices: ConditionParameters['choices']; pick?: (index: number, parameterId: string) => void }
+  /** 接在本层条件之后、添加按钮之前的内容。 */
+  extra?: ReactNode
 }) {
   function replace(index: number, row: JsonObject) {
     change(rows.map((current, position) => position === index ? row : current))
@@ -252,13 +299,15 @@ function ConditionRows({ rows, mode, change, changeMode, nested = false, ...cont
             </div>}
           </div>
           {group ? <div className="condition-children">
-            <ConditionRows {...context} rows={children} mode={group} nested
+            <ConditionRows {...context} rows={children} mode={group} nested parameters={parameters && { choices: parameters.choices }}
               change={next => replace(index, { [group]: next })}
               changeMode={next => replace(index, { [next]: children })} />
-          </div> : <ConditionLeaf {...context} config={row} change={next => replace(index, next)} />}
+          </div> : <ConditionLeaf {...context} config={row} change={next => replace(index, next)}
+            parameters={parameters && { choices: parameters.choices, pick: parameters.pick && (id => parameters.pick?.(index, id)) }} />}
         </div>
       </Fragment>
     })}
+    {extra}
     {!context.readOnly && context.fields.length > 0 && <div className="control-row condition-actions">
       <AddButton onClick={() => change([...rows, newCondition()])}>{nested ? '添加组内条件' : '添加条件'}</AddButton>
       <AddButton onClick={() => change([...rows, { all: [newCondition()] }])}>{nested ? '添加子分组' : '添加分组'}</AddButton>
@@ -309,9 +358,11 @@ function candidateLabel(value: unknown) {
   return value === '' ? '空字符串' : String(value)
 }
 
-function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParameter = false, localParameters, loadFieldValues }: ConditionContext & {
-  config: JsonObject; change: (value: JsonObject) => void
+function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParameter = false, localParameters, loadFieldValues, parameters }: ConditionContext & {
+  config: JsonObject; change: (value: JsonObject) => void; parameters?: LeafParameters
 }) {
+  // 选了「参数」但还没选定是哪一个：只记在页面上，原条件保持不变，选定后才改写配置。
+  const [choosing, setChoosing] = useState(false)
   const field = fields.find(candidate => candidate.fieldId === config.fieldId)
   const operator = textValue(config.operator)
   const membership = membershipOperator(operator)
@@ -330,7 +381,9 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
       : config.value !== undefined
         ? 'fixedValue'
         : defaultSource
-  const valueMode = hasLocal ? 'local' : rightField ? 'field' : hasParameter ? 'parameter' : valueSource
+  const sharedChoices = parameters?.pick && !fuzzyOperator(operator) ? parameters.choices(field) : []
+  const pickingShared = choosing && sharedChoices.length > 0
+  const valueMode = pickingShared ? 'shared' : hasLocal ? 'local' : rightField ? 'field' : hasParameter ? 'parameter' : valueSource
   const candidate = valueMode === 'fieldValue'
   const fieldValues = useFieldValues(field, takesValue && candidate && !readOnly, loadFieldValues)
   const list = arrayValue<unknown>(config.value)
@@ -352,6 +405,8 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   }
 
   function changeMode(next: string) {
+    setChoosing(next === 'shared')
+    if (next === 'shared') return
     if (next === 'field') return change({ ...base, rightFieldId: '' })
     if (next === 'parameter') return change({ ...base, parameter: textValue(bindingChoices[0]?.name) })
     if (next === 'local') return change({ ...base, localParameterId: localChoices[0]?.localParameterId ?? '' })
@@ -371,6 +426,15 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   let comparison: ReactNode
   if (takesValue && !field) {
     comparison = <Select label="比较值" disabled><option>请先选择筛选字段</option></Select>
+  } else if (takesValue && pickingShared) {
+    comparison = <Select label="参数" value="" disabled={readOnly} onChange={event => {
+      if (!event.target.value) return
+      setChoosing(false)
+      parameters?.pick?.(event.target.value)
+    }}>
+      <option value="">请选择参数</option>
+      {sharedChoices.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+    </Select>
   } else if (takesValue && hasLocal) {
     comparison = <Select label="比较用的局部参数" value={textValue(config.localParameterId)} disabled={readOnly}
       onChange={event => change({ ...base, localParameterId: event.target.value })}>
@@ -411,12 +475,14 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
         <option value="fieldValue" disabled={fuzzyOperator(operator)}>字段值</option>
         <option value="fixedValue">固定值</option>
         <option value="field" disabled={membership || fuzzyOperator(operator) || (!comparisonFields.length && !rightField)}>字段</option>
+        {parameters && <option value="shared" disabled={!sharedChoices.length}>{sharedChoices.length ? '参数'
+          : !parameters.pick ? '参数（仅用于分组外、以 AND 连接的条件）' : fuzzyOperator(operator) ? '参数（不支持模糊匹配）' : '参数（暂无适用的参数）'}</option>}
         {(bindingChoices.length > 0 || hasParameter) && <option value="parameter">已绑定参数</option>}
         {(localChoices.length > 0 || hasLocal) && <option value="local" disabled={fuzzyOperator(operator)}>局部参数</option>}
       </Select>}
       {comparison}
     </div>
-    {takesValue && field && !rightField && !hasParameter && !hasLocal && <>
+    {takesValue && field && !pickingShared && !rightField && !hasParameter && !hasLocal && <>
       {candidate && !readOnly && <>
         {fieldValues.loading && <Loading label="正在读取字段值" />}
         <ErrorNotice error={fieldValues.error} retry={fieldValues.retry} />

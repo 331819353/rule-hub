@@ -49,6 +49,9 @@ type conclusionDatasetInput struct {
 	selection string
 	// scope 是汇总之前的取数条件（期间、排除的渠道等），见 relation_claims.go。
 	scope string
+	// paired 是作者在规则中为关联这个数据集选定的对应字段，按作者指定处理，不要求覆盖推断出的唯一键；
+	// 同一对应值有多行且取值不同时，关联执行仍会报错（见 duplicateKeyError），不会任取一行。
+	paired [][]string
 }
 
 // processedCitation points into a specific dataset row (1-based).

@@ -91,12 +91,16 @@ const maxAnalysisMarkdownBytes = 256 << 10
 const maxDatasetNameRunes = 40
 
 func AgentConfigIssues(cfg Config) []Issue {
-	issues := cfg.LocalParameterIssues()
+	issues := append(cfg.LocalParameterIssues(), cfg.StructuredRuleIssues()...)
 	if len(cfg.AnalysisMarkdown) > maxAnalysisMarkdownBytes {
 		issues = append(issues, issue("/config/analysisMarkdown", "分析文档最多 256 KiB"))
 	}
 	if cfg.Datasets != nil && len(cfg.Datasets) == 0 {
-		issues = append(issues, issue("/config/datasets", "请至少添加一个数据集"))
+		message := "请至少添加一个数据集"
+		if cfg.Structured() {
+			message = "请在规则配置中添加规则并选择数据集"
+		}
+		issues = append(issues, issue("/config/datasets", message))
 	}
 	datasets := make(map[string]bool, len(cfg.Datasets))
 	for i, dataset := range cfg.Datasets {
@@ -156,7 +160,7 @@ func AgentConfigIssues(cfg Config) []Issue {
 			for _, binding := range cfg.UnifiedParameterBindings {
 				for _, target := range binding.Bindings {
 					if target.APIInput == param.Input && (target.DatasetID == dataset.DatasetID || target.DatasetID == "" && i == 0) {
-						issues = append(issues, issue(paramPath+"/input", "该可控参数已绑定统一参数，请从统一参数中移除后再拼接多个参数"))
+						issues = append(issues, issue(paramPath+"/input", "该入参已单独绑定参数，请在数据集设置的入参过滤中重新选择参数"))
 					}
 				}
 			}

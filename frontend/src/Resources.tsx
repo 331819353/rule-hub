@@ -8,7 +8,6 @@ import { ChainBadges, OperatorChains } from './OperatorChains'
 import { topicDraftSearchConfig, topicPreviewDefinitions } from './topicPreviewSearch'
 import { StructuredRules } from './StructuredRules'
 import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './SceneFields'
-import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { ParameterManagerDialog } from './ParameterAssets'
 import { EditorViewSwitch, EffectPreviewLayout, useEditorView } from './EffectPreviewLayout'
@@ -38,7 +37,7 @@ type ListProps = Navigation & {
 }
 
 const descriptions: Record<ResourceType, string> = {
-  scenes: '管理分析单元的基本信息、数据范围、统一参数和规则。',
+  scenes: '管理分析单元的基本信息、规则和数据集设置。',
   topics: '编排已发布的分析单元并预览整体效果。',
   'conclusion-services': '使用 DeerFlow 智能体、技能和已校验的证据生成分析结论。',
 }
@@ -195,10 +194,13 @@ function startingConfig(type: ResourceType): JsonObject {
 type EditorTab = readonly [id: string, name: string]
 
 // 分析单元的页签：规则配置在单元内完成，润色、预览后随单元一起发布。
-const sceneTabs: readonly EditorTab[] = [['overview', '基本信息'], ['scope', '数据范围'], ['parameters', '统一参数'], ['rules', '规则配置']]
+// 规则是配置的入口：数据集在规则句式中选取并自动加入单元，因此规则配置排在前面；
+// 「数据集设置」只在需要筛选、唯一键或接口入参时才用到。
+const sceneTabs: readonly EditorTab[] = [['overview', '基本信息'], ['rules', '规则配置'], ['scope', '数据集设置']]
 
-/** 旧链接中的规则页签（logic、style、workflow）统一打开分析单元的规则配置页签。 */
+/** 旧链接中的规则页签（logic、style、workflow）统一打开规则配置；原「统一参数」页签已并入数据集设置的过滤条件。 */
 export function sceneTabAlias(tab: string) {
+  if (tab === 'parameters') return 'scope'
   return tab === 'logic' || tab === 'style' || tab === 'workflow' ? 'rules' : tab
 }
 
@@ -311,7 +313,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const [previewEditorId] = useState(() => type === 'topics' && !exists ? crypto.randomUUID() : undefined)
   const [previewSettings, setPreviewSettings] = useState<PreviewSettings>(initialPreview ?? { values: {}, limit: 100 })
   // 分析单元共用一个预览面板，内容随页签变化：基本信息与规则配置看加工结果（结论、数据、图形卡片，由规则配置流程挂入），
-  // 数据范围与统一参数只看所选数据集的数据预览。
+  // 数据集设置只看所选数据集的数据预览。
   const [unitPreviewView, setUnitPreviewView] = useState<UnitPreviewView>('conclusion')
   const [rulePreviewTarget, setRulePreviewTarget] = useState<HTMLDivElement | null>(null)
   const [rulePreviewActions, setRulePreviewActions] = useState<HTMLDivElement | null>(null)
@@ -750,11 +752,9 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const sceneEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
     <div className="card-stack" hidden={selectedTab !== 'scope'}>
-      <SceneDatasets {...shared} base={base} csrf={csrf} tableResult={tables} assets={parameterAssets} loadFieldValues={loadFieldValues} />
+      <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets} loadFieldValues={loadFieldValues} manager={parameterManager} />
       <StructuredRules {...shared} tables={tables.data} />
     </div>
-    {selectedTab === 'parameters' && <SceneParameters {...shared} base={base} tableResult={tables}
-      assets={parameterAssets} manager={parameterManager} />}
     {/* 规则配置页签：编写规则草稿、生成润色；结论预览挂到共用的效果预览面板。
         流程在其他页签也保持挂载，切换页签不丢失润色进度与预览结果。 */}
     {isScene && <div hidden={selectedTab !== 'rules'}><RuleConfigurationFlow {...shared} base={base} savedConfig={saved.config} tables={tables.data}
@@ -762,7 +762,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       persistPolish={persistPolish} saveForPolish={saveForPolish} autoPolish={initialPreview?.polish}
       canPolish={canEdit && canPreview}
       path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision}
-      previewUnavailable={!saved.draftRevision ? '点击「生成润色」会先创建分析单元再润色；创建后可查看效果预览。' : undefined}
+      previewUnavailable={!saved.draftRevision ? '点击「运行规则」会先创建分析单元再运行；创建后可查看效果预览。' : undefined}
+      openPreview={() => editorView.setView('preview')} loadFieldValues={loadFieldValues}
       sharedPreview={canPreview} previewTarget={rulePreviewTarget} previewActionsTarget={rulePreviewActions} previewView={unitPreviewView} onPreviewStale={setRulePreviewStale}
       onChainPublished={chain => {
         setFollowedChain(chain.version)

@@ -619,6 +619,10 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if err != nil {
 		return nil, 0, err
 	}
+	// 结构化配置的规则以保存的配置为准：草稿由平台生成，没有润色，不采用请求中带来的草稿与润色结果。
+	if cfg.Structured() {
+		input.Drafts, input.Optimization, input.UseDrafts = ruleDrafts{Logic: cfg.AgentLogicRules}, nil, true
+	}
 	if err := input.Drafts.validateDatasetScopes(cfg); err != nil {
 		return nil, 0, err
 	}

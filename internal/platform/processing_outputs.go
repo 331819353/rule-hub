@@ -131,7 +131,9 @@ func (h *processingPlanHandler) outputProblems(scratch *ruleConfigMCPHandler, pl
 				results = append(results, p)
 			}
 		}
-		if problem := outputShape(*o, results); problem != "" {
+		// 点选式规则不分组时一行就是数据集的一条明细。数据集没有登记唯一键时无从写明粒度，内容相同的明细也是各自独立的记录。
+		detail := len(h.inner.job.structured) > 0 && len(o.Grain) == 0
+		if problem := outputShape(*o, results, detail); problem != "" {
 			fail("输出「%s」%s", o.From, problem)
 			continue
 		}
@@ -144,8 +146,8 @@ func (h *processingPlanHandler) outputProblems(scratch *ruleConfigMCPHandler, pl
 	return append(problems, h.requestProblems(d)...)
 }
 
-// outputShape 核对一份输出的字段与粒度，返回第一项问题。
-func outputShape(o design.Output, results []*processedDataset) string {
+// outputShape 核对一份输出的字段与粒度，返回第一项问题。detail 为真时每行是一条明细，不要求有字段区分各行。
+func outputShape(o design.Output, results []*processedDataset, detail bool) string {
 	if len(o.Fields) == 0 {
 		return "没有写明 fields"
 	}
@@ -177,7 +179,7 @@ func outputShape(o design.Output, results []*processedDataset) string {
 		}
 	}
 	switch {
-	case len(repeated) == 0:
+	case len(repeated) == 0 || detail:
 		return ""
 	case len(o.Grain) == 0:
 		return "有多行，须在 grain 中写明一行代表什么（" + strings.Join(repeated, "、") + "）"

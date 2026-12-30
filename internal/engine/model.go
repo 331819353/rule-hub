@@ -266,6 +266,11 @@ type Config struct {
 	AgentLogicRules           []AgentRule        `json:"agentLogicRules,omitempty"`
 	AgentStyleRules           []AgentRule        `json:"agentStyleRules,omitempty"`
 	RuleOptimization          *RuleOptimization  `json:"ruleOptimization,omitempty"`
+	// RuleMode 为 structured 时规则以点选方式配置：StructuredRules 是规则本身，FieldRoles 记录作者调整过的字段角色
+	// （数据集 → 字段 → 维度、指标或属性）。此时 AgentLogicRules 由平台按结构化规则生成，不由作者填写。
+	RuleMode        string                       `json:"ruleMode,omitempty"`
+	StructuredRules []StructuredRule             `json:"structuredRules,omitempty"`
+	FieldRoles      map[string]map[string]string `json:"fieldRoles,omitempty"`
 
 	UnifiedParameterBindings []UnifiedParameterBinding `json:"unifiedParameterBindings,omitempty"`
 	// SearchConditions are the request's resolved physical-field predicates, also included in FixedFilter.

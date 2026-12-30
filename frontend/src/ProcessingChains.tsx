@@ -44,11 +44,25 @@ function texts(value: unknown): string[] {
   return Array.isArray(value) ? value.map(textValue) : []
 }
 
+/** 相对时间在步骤中的写法（执行时按当天换算）对应的名称，与规则配置中的选项一致。 */
+const relativeTimes: Record<string, string> = {
+  today: '今天', yesterday: '昨天', this_week: '本周', last_week: '上周', last_days: '最近 N 天', this_month: '本月', last_month: '上月',
+  last_months: '最近 N 个月', this_quarter: '本季度', last_quarter: '上季度', this_year: '今年', last_year: '去年',
+}
+
+/** 比较值的文字：相对时间显示为「本月起点」这样的说法，引用另一列时显示该列的名称。 */
+function comparedText(value: string, label: (field: string) => string) {
+  const time = /^\{param:\$date:(\w+):(\d+):(start|end):\w*\}$/.exec(value)
+  if (time) return (relativeTimes[time[1]] ?? time[1]).replace('N', time[2]) + (time[3] === 'start' ? '的开始' : '的结束')
+  const field = /^\{([^{}:]+)\}$/.exec(value)
+  return field ? label(field[1]) : value
+}
+
 /** 一个条件的业务表述：字段 + 比较方式 + 取值；表达式条件去掉字段占位的花括号。 */
 function conditionText(condition: Record<string, unknown>, label: (field: string) => string): string {
   if (typeof condition.expr === 'string') return plainExpression(condition.expr, label)
   const op = textValue(condition.op)
-  const value = Array.isArray(condition.value) ? condition.value.map(textValue).join('、') : textValue(condition.value)
+  const value = Array.isArray(condition.value) ? condition.value.map(textValue).join('、') : comparedText(textValue(condition.value), label)
   return [label(textValue(condition.field)), compareLabels[op] ?? op, value].filter(Boolean).join(' ')
 }
 

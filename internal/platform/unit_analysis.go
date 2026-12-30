@@ -147,6 +147,8 @@ type unitAnalysisJob struct {
 	scopeNotes []string
 	// amountRules 是各单元对金额写法的要求，仅主题综合使用。
 	amountRules []string
+	// structured 是结构化配置的规则；不为空时加工设计由平台按规则直接映射（见 structured_rules.go），不由智能体设计。
+	structured []engine.StructuredRule
 }
 
 // statedText 返回设计思路与规则的原文，以及本次参数。业务人员已写明的因素和说法可以在结论中沿用，不要求数据再次证明。
@@ -452,14 +454,23 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	orchestrated := job.timings.track("orchestrate")
 	if !job.compiled {
 		// 独立重算与编排同时进行，等待时间基本不增加。
-		recomputed = s.startChainRecompute(ctx, job)
 		designed := job.timings.track("design")
-		err = s.runProcessingDesign(ctx, job, handler)
+		if len(job.structured) > 0 {
+			// 结构化规则的链路由平台确定性映射，没有模型参与，不需要另起一次独立重算来交叉核对。
+			err = s.runStructuredDesign(ctx, job, handler)
+		} else {
+			recomputed = s.startChainRecompute(ctx, job)
+			err = s.runProcessingDesign(ctx, job, handler)
+		}
 		designed()
 	}
 	// 数据算好之后才撰写：只有一张终表且没有设计思路时由平台成稿，结果表较多时分批，其余由一个会话撰写。
 	if err == nil {
-		if report = handler.directBrief(ctx); report == nil {
+		// 点选式规则且没有设计思路：结论直接由规则结果生成，不交给模型撰写。
+		if report = handler.structuredBrief(ctx); report == nil {
+			report = handler.directBrief(ctx)
+		}
+		if report == nil {
 			if batches := handler.writingBatches(); len(batches) > 0 {
 				report, err = s.runBatchedWriting(ctx, job, handler, batches, runStage)
 			} else {
@@ -467,7 +478,11 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 					err = rulePreviewStep(ctx, "executing", "write", "正在依据加工结果撰写结论。")
 				}
 				if err == nil {
-					report, err = runStage(ctx, handler, "", job.missing)
+					notes := job.missing
+					if len(job.structured) > 0 {
+						notes = append([]string{structuredWritingNote}, notes...)
+					}
+					report, err = runStage(ctx, handler, "", notes)
 				}
 			}
 		}
@@ -625,6 +640,9 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			GrantScope:   originalScope,
 			ParamsDigest: fingerprint(input.Params),
 		},
+	}
+	if cfg.Structured() {
+		job.structured = cfg.StructuredRules
 	}
 	// 与读取数据同时进行：补齐算子向量，并提前计算规则的查询向量。
 	s.operatorVectors.index(s, rq.tenant.ID, rq.account.user, scripts.all())
