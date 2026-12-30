@@ -2,7 +2,9 @@ package platform
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -199,5 +201,68 @@ func TestStructuredPlainOutput(t *testing.T) {
 	}))
 	if rows := out["明细"]; len(rows) != 8 || len(rows[0]) != 2 {
 		t.Fatalf("rows = %v", rows)
+	}
+}
+
+// TestStructuredRowParts: 逐行判断同样支持多条规则写入一份结果并选择输出；汇总时先按过滤条件筛选明细再统计。
+func TestStructuredRowParts(t *testing.T) {
+	parts := []engine.StructuredPart{
+		{ID: "a", Template: "threshold", Filters: []engine.StructuredFilter{{Action: "keep", StructuredGroup: when("", term("sales", "gt", json.Number("100")))}}},
+		{ID: "b", Template: "score", Scoring: &engine.StructuredScoring{Items: []engine.StructuredScoreItem{{Points: 10, StructuredGroup: when("", term("sales", "gt", json.Number("500")))}}}},
+		{ID: "c", Template: "classify", Tags: []engine.StructuredTag{{Label: "分类", Default: "其他", Cases: []engine.StructuredCase{{Value: "A 类", StructuredGroup: when("", term("score:b", "gt", json.Number("5")))}}}}},
+	}
+	out, _, _ := runStructured(t, analysisRule("rows", func(r *engine.StructuredRule) {
+		r.Name, r.Scope, r.Parts = "明细", validOnly, parts
+		r.Outputs = []engine.StructuredOutput{{Ref: "region"}, {Ref: "sales"}, {Ref: "month", Hidden: true}, {Ref: "status", Hidden: true}, {Ref: "cost", Hidden: true}}
+	}))
+	rows := out["明细"]
+	if len(rows) == 0 || len(rows[0]) != 5 {
+		t.Fatalf("rows = %v", rows)
+	}
+	for _, row := range rows {
+		sales, _ := strconv.ParseFloat(fmt.Sprint(row["销售额"]), 64)
+		if sales <= 100 || (fmt.Sprint(row["总分"]) == "10") != (sales > 500) || (row["分类"] == "A 类") != (sales > 500) {
+			t.Errorf("row = %v", row)
+		}
+	}
+}
+
+// TestStructuredDraftColumns: 条件、比较值或新加的指标还没有填写时，仍给出可以输出的字段，且与填写完整后的引用一致。
+func TestStructuredDraftColumns(t *testing.T) {
+	refs := func(rule engine.StructuredRule) ([]string, int) {
+		mapped := compileStructuredRules([]engine.StructuredRule{rule}, []structuredDataset{{ID: "orders", Name: "订单", Columns: structuredTestColumns}})
+		var out []string
+		for _, col := range mapped.Columns[rule.RuleID] {
+			out = append(out, col.Ref)
+		}
+		return out, len(mapped.Issues)
+	}
+	build := func(grouped bool, value any) engine.StructuredRule {
+		return analysisRule("draft", func(r *engine.StructuredRule) {
+			ref := "sales"
+			if grouped {
+				ref, r.Dimensions, r.Metrics = "metric:s", []string{"region"}, []engine.StructuredMetric{salesTotal}
+			}
+			r.Parts = []engine.StructuredPart{
+				{ID: "a", Template: "threshold", Filters: []engine.StructuredFilter{{Action: "keep", StructuredGroup: when("", term(ref, "gt", value))}}},
+				{ID: "b", Template: "score", Scoring: &engine.StructuredScoring{Items: []engine.StructuredScoreItem{{Points: 10, StructuredGroup: when("", term(ref, "gt", value))}}}},
+				{ID: "c", Template: "tag", Tags: []engine.StructuredTag{{Label: "标签", Cases: []engine.StructuredCase{{Value: "是", StructuredGroup: when("", term("score:b", "gt", value))}}}}},
+			}
+		})
+	}
+	for _, grouped := range []bool{false, true} {
+		full, issues := refs(build(grouped, json.Number("1")))
+		if issues != 0 || len(full) == 0 {
+			t.Fatalf("full = %v, issues = %d", full, issues)
+		}
+		draft := build(grouped, "")
+		if got, issues := refs(draft); issues == 0 || !slices.Equal(got, full) {
+			t.Errorf("grouped %v: draft = %v, want %v", grouped, got, full)
+		}
+		// 刚加入、还没有选择第二项的计算指标只影响它自己。
+		draft.Metrics = append(slices.Clone(draft.Metrics), engine.StructuredMetric{ID: "new", StructuredSubject: engine.StructuredSubject{Aggregation: map[bool]string{true: "sum"}[grouped], FieldID: "cost", Operator: "-"}})
+		if got, _ := refs(draft); !slices.Equal(got, full) {
+			t.Errorf("grouped %v: with unfinished metric = %v, want %v", grouped, got, full)
+		}
 	}
 }

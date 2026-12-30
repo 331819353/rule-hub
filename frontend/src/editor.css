@@ -860,6 +860,9 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .rule-metric-chip[data-active] { --token-line: var(--accent); }
 .rule-metric-editor { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-3); border-radius: var(--radius-group); background: var(--surface-subtle); }
 .rule-metric-editor .rule-where { background: var(--surface); }
+/* 汇总前的过滤条件：与前后文字同行，放不下时换行。 */
+.rule-scope { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.rule-scope-end { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; }
 /* 数据集内的业务规则：每条一张浅底卡片，自上而下即执行先后。 */
 .rule-parts { display: grid; flex: 1 1 100%; gap: var(--gap); min-width: 0; margin: 0; padding: 0; list-style: none; }
 .rule-part { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); }

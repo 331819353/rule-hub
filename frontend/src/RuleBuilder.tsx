@@ -11,7 +11,7 @@ import { AddButton, Badge, Button, Empty, ErrorNotice, Guidance, HelpTip, Loadin
 /**
  * 业务规则配置：先选一类模板（分类、标签、风险、阈值、评分、条件表达式），再逐项点选，不写自然语言。一条规则产出一份结果。
  *
- * 各类模板共用同一个顺序：数据 → 对象 → 指标 → 判断；只有「判断」随模板变化。关联数据集、范围条件、期间与排序收在「更多设置」中。
+ * 各类模板共用同一个顺序：数据 → 过滤 → 对象 → 指标 → 判断；只有「判断」随模板变化。关联数据集、期间与排序收在「更多设置」中。
  * 列表中一次只展开一条规则，其余显示由平台生成的一句话说明。
  * 规则保存后由后台确定性地映射为算子链路（见服务端 structured_rules.go），页面在保存前即可看到映射结果。
  *
@@ -711,18 +711,6 @@ function Clause({ label, hint, children, remove }: { label: string; hint?: strin
   </div>
 }
 
-/** 范围子句：只看满足条件的明细，分析规则与趋势规则共用。 */
-function ScopeClause({ rule, fields, role, readOnly, change, loadValues }: {
-  rule: StructuredRule; fields: Field[]; role: (field: Field) => FieldRole; readOnly: boolean; change: (rule: StructuredRule) => void
-  loadValues?: LoadValues
-}) {
-  if (!rule.scope) return null
-  return <Clause label="仅看" hint="范围条件：只看满足条件的明细数据" remove={readOnly ? undefined : () => change({ ...rule, scope: undefined })}>
-    <GroupEditor group={rule.scope} options={refOptions(rule, fields, role, 'scope')} readOnly={readOnly} loadValues={loadValues} rank={false}
-      change={scope => change({ ...rule, scope })} />
-  </Clause>
-}
-
 /**
  * 指标一侧的统计条件：只把满足条件的明细计入这一项，例如 退货率 = 金额合计（仅统计 状态 等于 退货）÷ 金额合计。
  * 关联数据集的指标在该数据集上汇总，只能按它自己的字段限定。
@@ -917,6 +905,70 @@ function repaired(rule: StructuredRule, fields: RuleField[], role: (field: Field
   }
 }
 
+/** 把条件、排序与输出中的引用逐个换成 to 返回的引用；换成同一个引用的输出设置只保留第一个。 */
+function rerouted(rule: StructuredRule, to: (ref: string) => string): StructuredRule {
+  const fix = <T extends TermGroup>(group: T): T => ({ ...group, conditions: group.conditions.map(term => term.group ? { ...term, group: fix(term.group) }
+    : { ...term, ref: to(term.ref), ...(term.base?.ref ? { base: { ...term.base, ref: to(term.base.ref) } } : {}) }) })
+  return {
+    ...rule, sort: rule.sort?.map(item => ({ ...item, ref: to(item.ref) })),
+    outputs: rule.outputs?.map(item => ({ ...item, ref: to(item.ref) })).filter((item, index, list) => list.findIndex(other => other.ref === item.ref) === index),
+    parts: rule.parts?.map(part => ({ ...part, filters: part.filters?.map(fix), tags: part.tags?.map(tag => ({ ...tag, cases: tag.cases.map(fix) })),
+      scoring: part.scoring && { ...part.scoring, items: part.scoring.items.map(fix) } })),
+  }
+}
+
+/**
+ * 汇总改为逐行：已填写的条件、排序与输出都保留。只是把一个字段汇总的指标直接换成该字段；计算指标与起了名称的指标保留，改为逐行计算；
+ * 计数在单行上没有意义，连同引用它的指标一起去掉，用到它们的条件由 repaired 换成待填写的。
+ */
+function toRows(rule: StructuredRule, fields: RuleField[], role: (field: Field) => FieldRole): StructuredRule {
+  const all = rule.metrics ?? []
+  const dropped = new Set(all.filter(metric => metric.aggregation?.startsWith('count')).map(metric => metric.metricId))
+  const uses = (metric: Metric) => [metric.fieldId, metric.rightFieldId].map(metricRef)
+  for (let size = -1; size !== dropped.size;) {
+    size = dropped.size
+    all.filter(metric => uses(metric).some(id => dropped.has(id))).forEach(metric => dropped.add(metric.metricId))
+  }
+  // 名称、运算与占比等变换都没有时，指标在单行上就是字段本身。
+  const plain = new Map(all.filter(metric => !dropped.has(metric.metricId) && !metric.name && !metric.operator && !metric.transform && !metricRef(metric.fieldId)).map(metric => [metricPrefix + metric.metricId, metric.fieldId]))
+  const to = (ref: string) => plain.get(ref) ?? ref
+  const metrics = all.filter(metric => !dropped.has(metric.metricId) && !plain.has(metricPrefix + metric.metricId)).map(metric => ({
+    ...metric, aggregation: '', where: undefined, rightWhere: undefined, fieldId: to(metric.fieldId), rightFieldId: metric.rightFieldId && to(metric.rightFieldId),
+    transform: periodTransforms.has(metric.transform ?? '') ? undefined : metric.transform }))
+  return repaired({ ...rerouted(rule, to), dimensions: [], metrics, periodFieldId: undefined }, fields, role)
+}
+
+/**
+ * 逐行改为汇总：before 是切换到逐行之前的配置，有它时恢复原来的维度、期间与各指标的统计方式，没有时按新数据集的默认内容给出。
+ * 条件、排序与输出中引用的数值字段换成该字段的指标，没有时补上合计；文字字段不在维度中时由 repaired 换成待填写的条件。
+ */
+function toGroups(rule: StructuredRule, before: StructuredRule | undefined, own: Field[], fields: RuleField[], role: (field: Field) => FieldRole): StructuredRule {
+  const start = before ?? newRule(rule.datasetId, own, role)
+  const byId = new Map(fields.map(field => [field.fieldId, field]))
+  const numeric = (id: string) => numericTypes.has(byId.get(id)?.type ?? '')
+  const dimensions = (start.dimensions ?? []).filter(id => byId.has(id))
+  const rows = rule.metrics ?? []
+  // 原来就有的指标恢复统计方式，切换到逐行时被省去的补回来；作者在逐行时移除的不再恢复，新加的按字段类型给出合计或计数。
+  const carried = new Set(before ? toRows(before, fields, role).metrics?.map(metric => metric.metricId) : [])
+  const kept = (start.metrics ?? []).filter(metric => rows.some(item => item.metricId === metric.metricId) || !carried.has(metric.metricId))
+  const metrics: Metric[] = [...kept, ...rows.filter(metric => !kept.some(item => item.metricId === metric.metricId))
+    .map(metric => ({ ...metric, aggregation: metric.aggregation || (metricRef(metric.fieldId) || numeric(metric.fieldId) ? 'sum' : 'count') }))]
+  const known = new Map(metrics.map(metric => [metric.metricId, metric]))
+  const usable = metrics.filter(metric => [metric.fieldId, metric.rightFieldId].map(metricRef).every(id => !id || known.has(id)))
+  // 只为条件用到的字段补指标；输出与排序中的其他明细字段在汇总后不存在，不必补。
+  const needed = new Set((rule.parts ?? []).flatMap(part => [...part.filters ?? [], ...(part.tags ?? []).flatMap(tag => tag.cases), ...part.scoring?.items ?? []])
+    .flatMap(group => leaves(group)).flatMap(term => [term.ref, term.base?.ref ?? '']))
+  const plain = (id: string) => usable.find(metric => metric.fieldId === id && !metric.name && !metric.operator && !metric.transform && !metric.where)
+  needed.forEach(id => {
+    if (numeric(id) && !dimensions.includes(id) && !plain(id)) usable.push({ metricId: newId('m_'), aggregation: 'sum', fieldId: id })
+  })
+  const to = (ref: string) => {
+    const metric = byId.has(ref) && !dimensions.includes(ref) ? plain(ref) : undefined
+    return metric ? metricPrefix + metric.metricId : ref
+  }
+  return repaired({ ...rerouted(rule, to), dimensions, metrics: usable, periodFieldId: start.periodFieldId && dimensions.includes(start.periodFieldId) ? start.periodFieldId : undefined }, fields, role)
+}
+
 /** 六类模板的选择：先看用途与例子，再点选。 */
 function TemplateGallery({ choose, cancel }: { choose: (template: Template) => void; cancel?: () => void }) {
   return <div className="rule-gallery">
@@ -1083,7 +1135,7 @@ function OutputFields({ rule, columns, role, readOnly, change }: {
   const settings = rule.outputs ?? []
   const position = (ref: string) => { const at = settings.findIndex(item => item.ref === ref); return at < 0 ? settings.length : at }
   const list = columns.map(column => ({ ...column, hidden: !!settings.find(item => item.ref === column.ref)?.hidden })).sort((a, b) => position(a.ref) - position(b.ref))
-  if (!list.length) return <span className="rule-word">上面的内容填写完整后，在这里点选要输出的字段</span>
+  if (!list.length) return <span className="rule-word">补全上面的对象或指标后，在这里点选要输出的字段</span>
   const save = (next: OutputColumn[]) => change(next.map(({ ref, hidden }) => ({ ref, ...(hidden ? { hidden } : {}) })))
   /** 把一个字段移到另一个位置，其余依次顺移。 */
   const move = (ref: string, to: number) => {
@@ -1126,9 +1178,9 @@ function FormStep({ title, hint, children }: { title: string; hint?: string; chi
 }
 
 /**
- * 一个数据集的表单，自上而下是业务人员的思考顺序：判断谁、看哪些指标、有哪些规则、输出什么。
+ * 一个数据集的表单，自上而下是业务人员的思考顺序：用哪些明细、判断谁、看哪些指标、有哪些规则、输出什么。
  * 对象、指标与输出只配置一次，由其中的各条业务规则共用。
- * 指标平时只显示名称，点开才编辑；关联、范围、期间与排序不是每条规则都要，收在「更多设置」中并注明已设了哪些。
+ * 指标平时只显示名称，点开才编辑；关联、期间与排序不是每条规则都要，收在「更多设置」中并注明已设了哪些。
  */
 function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, chooseRelated, columns, issues }: {
   rule: StructuredRule; fields: RuleField[]; role: (field: Field) => FieldRole; readOnly: boolean; change: (rule: StructuredRule) => void
@@ -1139,6 +1191,8 @@ function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, c
   issues: (index: number) => Issue[]
 }) {
   const [editing, setEditing] = useState<string>()
+  // 切换到逐行之前的汇总配置，切换回来时据此恢复维度与统计方式。
+  const [summary, setSummary] = useState<StructuredRule>()
   // 正在为数据集挑选新规则的类型。
   const [picking, setPicking] = useState(false)
   const parts = rule.parts ?? []
@@ -1260,13 +1314,14 @@ function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, c
   }
   const own = fields.filter(field => !field.group)
   const trend = rule.kind === 'trend'
-  /** 汇总后判断与逐行判断之间切换；条件引用的对象随之更新。 */
+  /** 汇总后判断与逐行判断之间切换：已填写的内容尽量保留，见 toRows 与 toGroups。 */
   const setGrouped = (next: boolean) => {
     if (next === isGrouped) return
-    const { dimensions: dims, metrics: list } = next ? newRule(rule.datasetId, own, role) : { dimensions: [], metrics: [] }
-    change(repaired({ ...rule, dimensions: dims, metrics: list, periodFieldId: undefined }, fields, role))
+    if (next) return change(toGroups(rule, summary, own, fields, role))
+    setSummary(rule)
+    change(toRows(rule, fields, role))
   }
-  const configured = [rule.related?.length ? `关联 ${rule.related.length} 个数据集` : '', rule.scope ? '范围条件' : '', rule.periodFieldId ? '期间' : '',
+  const configured = [rule.related?.length ? `关联 ${rule.related.length} 个数据集` : '', rule.periodFieldId ? '期间' : '',
     sort.length ? '排序' : '', rule.limit ? `取前 ${rule.limit} 行` : ''].filter(Boolean)
   const metric = metrics.find(item => item.metricId === editing)
   const metricIndex = metric ? metrics.indexOf(metric) : -1
@@ -1281,11 +1336,10 @@ function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, c
     </Token>}
   </>
   const more = <details className="rule-more">
-    <summary>更多设置<small>{configured.length ? '已设：' + configured.join('、') : trend ? '范围条件' : '关联数据集、范围条件、期间、排序'}</small></summary>
+    <summary>更多设置<small>{configured.length ? '已设：' + configured.join('、') : '关联数据集、期间、排序'}</small></summary>
     <div className="rule-clauses">
-      {!trend && <RelatedClause rule={rule} fields={fields} role={role} choices={choices} readOnly={readOnly} change={related => set(withRelated(rule, related))} choose={chooseRelated} />}
-      <ScopeClause rule={rule} fields={trend ? own : fields} role={role} readOnly={readOnly} change={change} loadValues={loadValues} />
-      {!trend && dimensions.length > 0 && <Clause label="期间" hint="把一个维度指定为期间后，指标可以求累计、环比与同比">
+      <RelatedClause rule={rule} fields={fields} role={role} choices={choices} readOnly={readOnly} change={related => set(withRelated(rule, related))} choose={chooseRelated} />
+      {dimensions.length > 0 && <Clause label="期间" hint="把一个维度指定为期间后，指标可以求累计、环比与同比">
         <Token label="期间字段" tone="operator" value={rule.periodFieldId ?? ''} disabled={readOnly} onChange={periodFieldId => set({ periodFieldId: periodFieldId || undefined })}>
           <option value="">无</option>
           {dimensions.filter(id => byId.has(id)).map(id => <option key={id} value={id}>{fieldName(byId.get(id)!)}</option>)}
@@ -1313,12 +1367,24 @@ function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, c
       <span className="rule-word">行</span>
     </Clause>}
       {!readOnly && <div className="rule-clause-add" role="group" aria-label="添加设置">
-        {!trend && <button type="button" onClick={() => set({ related: [...rule.related ?? [], { datasetId: '' }] })}>关联数据集</button>}
-        {!rule.scope && <button type="button" onClick={() => change({ ...rule, scope: { conditions: [newTerm(refOptions(rule, trend ? own : fields, role, 'scope'), true)] } })}>范围条件</button>}
-        {!trend && !sort.length && !rule.limit && <button type="button" onClick={() => set({ sort: [{ ref: resultOptions[0]?.ref ?? '', direction: 'desc' }] })}>排序与取前</button>}
+        <button type="button" onClick={() => set({ related: [...rule.related ?? [], { datasetId: '' }] })}>关联数据集</button>
+        {!sort.length && !rule.limit && <button type="button" onClick={() => set({ sort: [{ ref: resultOptions[0]?.ref ?? '', direction: 'desc' }] })}>排序与取前</button>}
       </div>}
     </div>
   </details>
+  // 过滤在明细上进行，先于汇总与各条规则，因此放在对象之前。
+  const scope = <FormStep title="过滤" hint="先筛选明细，再汇总或逐行判断；筛掉的明细不参与任何计算">
+    {rule.scope ? <>
+      <span className="rule-word">仅看</span>
+      <div className="rule-scope"><GroupEditor group={rule.scope} options={refOptions(rule, trend ? own : fields, role, 'scope')} readOnly={readOnly} loadValues={loadValues} rank={false}
+        change={next => change({ ...rule, scope: next })} /></div>
+      <span className="rule-word rule-scope-end">的明细{isGrouped || trend ? '，再汇总' : ''}
+        {!readOnly && <button type="button" className="rule-inline-remove" aria-label="移除过滤条件" onClick={() => change({ ...rule, scope: undefined })}><X size={14} aria-hidden="true" /></button>}</span>
+    </> : <>
+      {!readOnly && <button type="button" className="rule-add-inline" onClick={() => change({ ...rule, scope: { conditions: [newTerm(refOptions(rule, trend ? own : fields, role, 'scope'), true)] } })}>＋ 过滤条件</button>}
+      <span className="rule-word">{isGrouped || trend ? '汇总前先筛选明细，未设置时全部参与汇总' : '先筛选明细，未设置时判断全部明细'}</span>
+    </>}
+  </FormStep>
   // 输出放在最后：前面各段决定结果有哪些字段，这里只决定交付哪些、按什么先后。
   const output = <FormStep title="输出" hint="结果包含哪些字段、按什么先后；不输出的字段仍可用于判断与排序">
     <OutputFields rule={rule} columns={columns} readOnly={readOnly} change={outputs => change({ ...rule, outputs })}
@@ -1345,11 +1411,12 @@ function RuleForm({ rule, fields, role, readOnly, change, loadValues, choices, c
     }}>连续增长或下降</button>
   </Segmented>
   if (trend) return <>
+    {scope}
     <FormStep title="规则">{mode}<TrendSentence rule={rule} fields={own} role={role} readOnly={readOnly} change={change} loadValues={loadValues} /></FormStep>
-    {more}
     {output}
   </>
   return <>
+    {scope}
     <FormStep title="对象" hint="判断的是什么：汇总后的每个对象，或每一行明细">
       <Segmented label="判断方式" active={isGrouped ? 'group' : 'row'} className="rule-role-switch rule-mode">
         <button type="button" aria-pressed={isGrouped} disabled={readOnly} onClick={() => setGrouped(true)}>汇总后判断</button>
@@ -1472,6 +1539,7 @@ function RuleValues({ tableId, related, load, children }: {
 
 const builderHelp = [
   '先添加数据集，再为它添加一条或多条规则，全部点选，不需要写文字。同一个数据集的规则共同决定一份输出，保存后由平台自动映射为算子链路。',
+  '过滤：在汇总或逐行判断之前先筛选明细，筛掉的不参与计算；要筛选汇总后的结果，请添加阈值规则。',
   '执行先后：规则从上到下依次执行，前面过滤掉的不再参与后面的判断；后面的规则可以使用前面评分规则的总分。',
   '对象与指标：每个数据集只选一次，各条规则共用。同一数据集需要另一种汇总方式时，再添加一次该数据集，得到另一份输出。',
   '· 分类规则：每个对象归入一个类别，从上到下取第一个满足的。',

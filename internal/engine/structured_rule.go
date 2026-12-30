@@ -579,7 +579,7 @@ func (r StructuredRule) Problems() []Issue {
 					fail(at+"/value", "名次须为不小于 1 的整数")
 				}
 				if !ranked {
-					fail(at+"/operator", "范围条件不能使用排名，请把它放到结果条件中")
+					fail(at+"/operator", "过滤条件不能使用排名，请改为添加阈值规则")
 				}
 			case t.Operator == StructuredOpIsNull || t.Operator == StructuredOpIsNotNull:
 			case t.Operator == StructuredOpIn || t.Operator == StructuredOpNotIn:
@@ -605,7 +605,7 @@ func (r StructuredRule) Problems() []Issue {
 		group(path, g, false)
 		for i, t := range g.Terms() {
 			if strings.HasPrefix(t.Ref, StructuredScorePrefix) || strings.HasPrefix(t.Ref, StructuredMetricRef) || t.Base != nil && strings.HasPrefix(t.Base.Ref, StructuredMetricRef) {
-				fail(fmt.Sprintf("%s/conditions/%d/ref", path, i), "范围条件只能判断数据集的字段")
+				fail(fmt.Sprintf("%s/conditions/%d/ref", path, i), "过滤条件只能判断数据集的字段")
 			}
 		}
 	}

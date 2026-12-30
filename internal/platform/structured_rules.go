@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -179,6 +180,7 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 			for _, p := range problems {
 				plan.Issues = append(plan.Issues, engine.Issue{Code: p.Code, Field: path + p.Field, Message: p.Message})
 			}
+			plan.Columns[rule.RuleID] = structuredDraftColumns(rule, *ds, byDataset)
 			continue
 		}
 		c := newStructuredCompiler(*ds)
@@ -189,6 +191,7 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 		if len(c.issues) > 0 {
 			// 关联的数据集不可用时，规则中的关联字段都无法解析，只报告关联本身的问题。
 			plan.Issues = append(plan.Issues, c.issues...)
+			plan.Columns[rule.RuleID] = structuredDraftColumns(rule, *ds, byDataset)
 			continue
 		}
 		if rule.Kind == engine.StructuredKindTrend {
@@ -222,6 +225,9 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 					plan.Issues = append(plan.Issues, problem)
 				}
 			}
+			if plan.Columns[rule.RuleID] == nil {
+				plan.Columns[rule.RuleID] = structuredDraftColumns(rule, *ds, byDataset)
+			}
 			continue
 		}
 		// 结果名称：作者起的名称优先；多个数据集都有规则时带上数据集名称；重名时加序号。
@@ -244,6 +250,103 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 		plan.Recipes = append(plan.Recipes, recipe)
 	}
 	return plan
+}
+
+// draftRule 是推算输出字段时使用的规则副本，见 structuredDraftColumns。
+type draftRule struct{ engine.StructuredRule }
+
+// fillDraft 把各分支与评分项的条件换成占位条件：引用一个结果中必然存在的字段或指标并判断不为空。
+func (r *draftRule) fillDraft(ds structuredDataset) {
+	ref := cmp.Or(ds.Columns[0].FieldID, ds.Columns[0].Field)
+	switch {
+	case len(r.Dimensions) > 0:
+		ref = r.Dimensions[0]
+	case r.Grouped() && len(r.Metrics) > 0:
+		ref = engine.StructuredMetricRef + r.Metrics[0].ID
+	}
+	always := engine.StructuredGroup{Conditions: []engine.StructuredTerm{{Ref: ref, Operator: engine.StructuredOpIsNotNull}}}
+	for i := range r.Parts {
+		part := &r.Parts[i]
+		part.Tags = slices.Clone(part.Tags)
+		for j := range part.Tags {
+			part.Tags[j].Cases = []engine.StructuredCase{{Value: "是", StructuredGroup: always}}
+		}
+		if part.Scoring != nil {
+			scoring := *part.Scoring
+			scoring.Items = slices.Clone(scoring.Items)
+			for j := range scoring.Items {
+				scoring.Items[j].Points, scoring.Items[j].StructuredGroup = 1, always
+			}
+			part.Scoring = &scoring
+		}
+	}
+}
+
+// draftProblemPath 从问题的位置取出可以单独去掉的一项。
+var draftProblemPath = regexp.MustCompile(`^/(metrics|dimensions|related|parts)/(\d+)(?:/tags/(\d+))?`)
+
+// discard 去掉问题所在的一项，返回是否去掉了内容；位置不明确时不处理。
+func (r *draftRule) discard(field string) bool {
+	m := draftProblemPath.FindStringSubmatch(field)
+	if m == nil {
+		return false
+	}
+	i, _ := strconv.Atoi(m[2])
+	switch {
+	case m[1] == "metrics" && i < len(r.Metrics):
+		r.Metrics = slices.Delete(r.Metrics, i, i+1)
+	case m[1] == "dimensions" && i < len(r.Dimensions):
+		r.Dimensions = slices.Delete(r.Dimensions, i, i+1)
+	case m[1] == "related" && i < len(r.Related):
+		r.Related = slices.Delete(r.Related, i, i+1)
+	case m[1] == "parts" && i < len(r.Parts):
+		// 一条规则有多列标记时只去掉有问题的一列。
+		if j, err := strconv.Atoi(m[3]); err == nil && j < len(r.Parts[i].Tags) && len(r.Parts[i].Tags) > 1 {
+			r.Parts[i].Tags = slices.Delete(r.Parts[i].Tags, j, j+1)
+		} else {
+			r.Parts = slices.Delete(r.Parts, i, i+1)
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+// structuredDraftColumns 给出尚未填写完整的规则可以输出的字段，使作者填写条件的同时就能选择输出，不必等到全部填完。
+// 结果有哪些字段只取决于对象、指标与各条规则新增的列，与条件的内容无关：这里把条件换成必然成立的占位条件，
+// 去掉过滤、取舍与排序，再逐个去掉仍有问题的指标、维度、关联或规则，直到可以编译。趋势规则的字段是固定的一组，不在此处理。
+func structuredDraftColumns(rule engine.StructuredRule, ds structuredDataset, byDataset map[string]*structuredDataset) []structuredColumn {
+	if rule.Kind == engine.StructuredKindTrend || len(ds.Columns) == 0 {
+		return nil
+	}
+	draft := draftRule{rule}
+	draft.Scope, draft.Sort, draft.Limit = nil, nil, 0
+	draft.Dimensions, draft.Metrics, draft.Related = slices.Clone(rule.Dimensions), slices.Clone(rule.Metrics), slices.Clone(rule.Related)
+	draft.Filters, draft.Tags, draft.Scoring, draft.HitsOnly, draft.Parts = nil, nil, nil, false, nil
+	for i, part := range rule.ActiveParts() {
+		if len(part.Tags) > 0 || part.Scoring != nil {
+			draft.Parts = append(draft.Parts, engine.StructuredPart{ID: "draft" + strconv.Itoa(i), Template: cmp.Or(part.Template, engine.StructuredTemplateExpression), Tags: part.Tags, Scoring: part.Scoring})
+		}
+	}
+	// 每次循环至少去掉一项，因此必然结束。
+	for {
+		draft.fillDraft(ds)
+		problems := draft.Problems()
+		if len(problems) == 0 {
+			c := newStructuredCompiler(ds)
+			if c.relate(draft.StructuredRule, byDataset); len(c.issues) == 0 {
+				var recipe structuredRecipe
+				var sentence string
+				if recipe.Steps, recipe.Fields, recipe.Grain, _ = c.analysis(draft.StructuredRule); len(c.issues) == 0 {
+					return c.outputs(draft.StructuredRule, &recipe, &sentence)
+				}
+			}
+			problems = c.issues
+		}
+		if !slices.ContainsFunc(problems, func(p engine.Issue) bool { return draft.discard(p.Field) }) {
+			return nil
+		}
+	}
 }
 
 // outputs 按规则的输出设置取舍并排列结果字段，返回全部可选的字段。排序与取前在此之前完成，因此可以引用不输出的字段。
@@ -692,7 +795,7 @@ func (c *structuredCompiler) target(st *analysisState, ref, suffix string) (stru
 		return structuredTarget{}, false
 	}
 	if st.grouped && !slices.Contains(st.rule.Dimensions, ref) {
-		c.fail(suffix, "分组统计后结果中没有明细字段「%s」：请把它加入维度，或把这个条件放到范围条件中", col.Field)
+		c.fail(suffix, "分组统计后结果中没有明细字段「%s」：请把它加入维度，或把这个条件放到「过滤」中，在汇总前筛选明细", col.Field)
 		return structuredTarget{}, false
 	}
 	return structuredTarget{column: col.Field, numeric: engine.NumericFieldType(col.Type), text: "「" + col.Field + "」", kind: col.Type}, true
@@ -763,7 +866,7 @@ func closeText(text, suffix string) string {
 	return text + suffix
 }
 
-// scopeText 是范围条件的文字，没有范围条件时为空。
+// scopeText 是过滤条件（汇总前对明细的筛选）的文字，没有范围条件时为空。
 func (c *structuredCompiler) scopeText(rule engine.StructuredRule) string {
 	if rule.Scope == nil || len(rule.Scope.Conditions) == 0 {
 		return ""

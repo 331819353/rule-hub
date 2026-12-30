@@ -33,10 +33,22 @@ test('规则的数据集分为内置与通用两组，通用数据集默认折�
     await page.getByRole('button', { name: '＋ 添加规则' }).click()
     await page.getByRole('button', { name: /^分类规则/ }).click()
     await expect(page.getByRole('list', { name: '业务规则', exact: true }).locator(':scope > li')).toHaveCount(2)
-    for (const input of await page.getByRole('textbox', { name: '比较值' }).all()) await input.fill('1')
+    // 比较值还没有填写时就可以选择输出。
     const outputs = page.getByRole('group', { name: '输出字段' })
     await expect(outputs.getByRole('button', { name: '分类', exact: true })).toHaveAttribute('aria-pressed', 'true')
     await expect(outputs.getByRole('button', { name: '分类2', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    const values = page.getByRole('textbox', { name: '比较值' })
+    for (const input of await values.all()) await input.fill('1')
+    // 汇总与逐行之间切换时保留各条规则与已填写的比较值，两种方式都能选择输出。
+    for (const mode of ['逐行判断', '汇总后判断']) {
+      await page.getByRole('button', { name: mode, exact: true }).click()
+      await expect(page.getByRole('list', { name: '业务规则', exact: true }).locator(':scope > li')).toHaveCount(2)
+      for (const input of await values.all()) await expect(input).toHaveValue('1')
+      await expect(outputs.getByRole('button', { name: '分类2', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    }
+    // 过滤在对象之前直接可见，先筛选明细再汇总。
+    await page.getByRole('button', { name: '＋ 过滤条件' }).click()
+    await page.getByRole('button', { name: '移除过滤条件' }).click()
     const trigger = page.getByRole('button', { name: /^数据集 1：/ })
     const panel = page.getByRole('dialog', { name: '数据集 1', exact: true })
     const common = panel.getByRole('button', { name: /^通用数据集/ })
