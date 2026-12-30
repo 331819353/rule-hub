@@ -332,18 +332,19 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	effective := publishedEffectRules(in.cfg)
 	// 逻辑规则中的条件标签（超过 43 件注明「重点区域」）同样是交付要求。综合未完成而直接展示单元结果时，表格也须带标签。
 	effective.StyleCards = slices.Concat(effective.StyleCards, statementBadgeCards(effective))
+	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
+	style := publishedAmountStyle(unit.design, effective)
 	report := &topicConclusionReport{Title: in.unit.Title, Method: "compiled"}
 	for _, i := range finals {
 		d := outputs[i]
 		unit.run.OutputRows += d.Table.Total
-		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset)))
+		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset), style))
 		for _, f := range replayFacts(unit.SectionCode, unit.SectionCode+"/"+processed[i].ID, d) {
 			unit.facts = append(unit.facts, f)
 			report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: f.ID, SectionCode: f.Section, Values: map[string]string{"指标": f.Definition, "结果": f.DisplayValue}})
 		}
 	}
 	unit.Report = report
-	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
 	unit.material = replayedMaterial(in.unit.Title, unit.design, effective, processed, job.params)
 	markOutputs(unit.material.inputs, chain.Design)
 	if slices.Contains(in.topic.Compiled.Written, in.unit.Code) {

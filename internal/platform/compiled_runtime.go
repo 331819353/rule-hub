@@ -711,14 +711,19 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 			report.setStyledText(fmt.Sprintf("/sections/0/rows/%d/4", i), []conclusionPart{{Text: notice, Tone: map[string]string{"positive": "met", "warning": "below", "muted": "muted"}[tone]}})
 		}
 	}
+	effective := publishedEffectRules(in.cfg)
+	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
+	style := publishedAmountStyle(unit.design, effective)
 	// 指标表放在第一节（样式路径按第一节编排），只有明细输出时不建空的指标表。
+	// 展示用的一份按规则整理写法，block 保留原值供撰写与核对。
 	if len(block.Rows) > 0 {
-		report.Sections = []topicConclusionBlock{block}
+		shown := block
+		shown.Rows = style.tidyMetrics(block.Rows)
+		report.Sections = []topicConclusionBlock{shown}
 	}
 	// 明细表按样式渲染规则逐行套用颜色、加粗与标签。
-	effective := publishedEffectRules(in.cfg)
 	for _, d := range result.tables {
-		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset)))
+		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset), style))
 	}
 	for _, f := range result.facts {
 		f.Section = unit.SectionCode
@@ -727,7 +732,6 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 		report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: f.ID, SectionCode: f.Section, Values: map[string]string{"指标": f.Definition, "期间": f.Period, "结果": f.DisplayValue}})
 	}
 	unit.Report = report
-	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
 	unit.material = compiledWritingJob(in.unit.Title, unit.design, effective, block, result.tables, resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params))
 	// 发布时确认过设计思路的章节，另由智能体依据这些结果撰写结论；指标表留作核对与回退。
 	if slices.Contains(plan.Written, in.unit.Code) {
@@ -738,7 +742,8 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 
 // detailSection 把明细输出排成表格章节，单元格按样式渲染规则套用样式（并统一转义为安全行内 HTML）；
 // 行数超过交付上限时在标题注明完整行数。
-func detailSection(d detailOutput, sets []renderRuleSet) topicConclusionBlock {
+// 金额按 style 书写，与撰写的结论一致。
+func detailSection(d detailOutput, sets []renderRuleSet, style amountStyle) topicConclusionBlock {
 	t := detailTableBody(d, engine.DetailRowLimit)
 	heading := d.Label
 	if d.Table.Truncated() {
@@ -747,19 +752,19 @@ func detailSection(d detailOutput, sets []renderRuleSet) topicConclusionBlock {
 		heading = fmt.Sprintf("%s（%d 条）", d.Label, d.Table.Total)
 	}
 	columns, texts := t["columns"].([]string), t["rows"].([][]string)
-	// 金额列在表头注明单位，取值使用千分位；样式条件仍按原值判断。
+	// 金额列按规则折亿、注明单位；样式条件仍按原值判断。
 	for j, c := range d.Table.Columns {
 		unit := d.units[c.ID]
 		if moneyMagnitude(unit) == 0 {
 			continue
 		}
-		if namedMoneyUnit(columns[j]) == "" {
-			columns[j] += "（" + unit + "）"
+		cells := make([]string, len(texts))
+		for i, row := range texts {
+			cells[i] = row[j]
 		}
-		for _, row := range texts {
-			if v, ok := new(big.Rat).SetString(row[j]); ok {
-				row[j] = briefNumber(v, -1)
-			}
+		columns[j], cells = style.moneyCells(columns[j], unit, cells)
+		for i, row := range texts {
+			row[j] = cells[i]
 		}
 	}
 	rows := renderDetailRows(d.Table.Columns, texts, d.Table.Rows, sets)

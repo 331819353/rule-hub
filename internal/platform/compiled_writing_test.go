@@ -86,7 +86,7 @@ func TestWriteCompiled(t *testing.T) {
 func TestCompiledMarkup(t *testing.T) {
 	d := detailOutput{Label: "<清单>", Table: engine.DetailTable{Total: 1, Columns: []engine.RelColumn{{ID: "n", Name: "名称"}}, Rows: [][]any{{"<b>x</b>"}}}}
 	sets := []renderRuleSet{{Rules: []engine.RenderRule{{Target: engine.RenderRow, Color: "red"}}}}
-	section := compiledPayload(&topicConclusionReport{Sections: []topicConclusionBlock{detailSection(d, sets)}}).Sections[0]
+	section := compiledPayload(&topicConclusionReport{Sections: []topicConclusionBlock{detailSection(d, sets, amountStyle{commas: true})}}).Sections[0]
 	if cell := section.Rows[0][0]; !strings.Contains(cell, `<span style="color:#d93025`) || strings.Contains(cell, "<b>") || strings.Contains(section.Heading, "<清单>") {
 		t.Fatal(section)
 	}

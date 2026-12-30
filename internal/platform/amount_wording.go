@@ -5,9 +5,12 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"rulehub/internal/engine"
 )
 
 // 智能体写金额时会把「867.8 万元」写成「867.8亿」，或漏写百分号、忘记取整。数值本身取自结果，错的只是单位与格式，
@@ -24,11 +27,17 @@ var (
 	amountTail = regexp.MustCompile(`^((?:\s|<[^>]*>)*)(万亿|千万|百万|亿|万)?(元)?`)
 	// countedNoun 匹配「万台」「万人次」中的量词，此时不是金额。
 	countedNoun = regexp.MustCompile(`^\s*(?:台|人|件|个|单|套|户|家|次|吨|辆|条|笔|份|平|公|亩|只|张|页)`)
-	foldRule    = regexp.MustCompile(`折(?:算)?(?:成|为|合)?\s*亿`)
-	noCommas    = regexp.MustCompile(`(?:不要|不用|不使用|不加|不带|无需|取消|去掉|禁止|禁用|禁)(?:使用|加|带)?\s*千分位`)
-	growthWhole = regexp.MustCompile(`(?:增幅|降幅|同比|环比|增速|增长率|变动率)[^，。；;\n]{0,12}(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
-	ratioWhole  = regexp.MustCompile(`(?:百分比|百分数|比率)[^，。；;\n]{0,12}(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
-	notWhole    = regexp.MustCompile(`(?:不|勿|禁止|无需)(?:要|得|需)?取整`)
+	// foldRule 匹配要求折亿的说法，「亿」可以带引号。
+	foldRule = regexp.MustCompile(`折(?:算)?(?:成|为|合)?\s*["“'「]?亿`)
+	// foldDecimals 取出折亿后的小数位数，如「折亿保留1位小数」「折"亿"（1位小数）」；foldWhole 匹配满 10 亿不留小数。
+	foldDecimals = regexp.MustCompile(`折(?:算)?(?:成|为|合)?\s*["“'「]?亿["”'」]?[^0-9，,。；;\n]{0,8}([0-4一二两三四])\s*位小数`)
+	foldWhole    = regexp.MustCompile(`(?:≥|>=|＞=|大于等于|不小于|不低于|达到|满)\s*10\s*亿?(?:元)?(?:[^0-9万千百%％，,。；;\n]{0,4})(?:不(?:保留|带|留|要)小数|无小数|禁小数|取整|(?:保留|显示)(?:为)?整数)`)
+	noCommas     = regexp.MustCompile(`(?:不要|不用|不使用|不加|不带|无需|取消|去掉|禁止|禁用|禁)(?:使用|加|带)?\s*千分位`)
+	growthWhole  = regexp.MustCompile(`(?:增幅|降幅|同比|环比|增速|增长率|变动率)[^，。；;\n]{0,12}(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
+	ratioWhole   = regexp.MustCompile(`(?:百分比|百分数|比率)[^，。；;\n]{0,12}(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
+	// rateWhole 匹配完成率取整的要求。中间写明小数位数的（完成率保留2位小数、增幅取整）说的是另一项指标，由 amountStyleOf 排除。
+	rateWhole = regexp.MustCompile(`(?:完成率|达成率)([^，,。；;\n]{0,24}?)(?:取整|(?:保留|显示)(?:为)?整数|到整数|不保留小数|不带小数|无小数)`)
+	notWhole  = regexp.MustCompile(`(?:不|勿|禁止|无需)(?:要|得|需)?取整`)
 	// ratioWord 找出数字之前最近的比率用语，growthWord 判断它是否为增幅类。
 	ratioWord  = regexp.MustCompile(`同比|环比|增幅|降幅|增速|增长率|变动率|增长|下降|提升|下滑|上升|回落|达成率|完成率|毛利率|利润率|占比|比重|率`)
 	growthWord = regexp.MustCompile(`^(?:同比|环比|增幅|降幅|增速|增长率|变动率|增长|下降|提升|下滑|上升|回落)$`)
@@ -36,8 +45,10 @@ var (
 	ratioBefore = regexp.MustCompile(`(?:同比|环比|增幅|降幅|增速|增长率|变动率|达成率|完成率|毛利率|利润率|占比)(?:增长|下降|提升|下滑|上升|回落|为|是|约|达|[:：\s])*[+＋\-−–]?$`)
 	ratioAfter  = regexp.MustCompile(`^\s*(?:$|[，。；、,;）)】」！!])`)
 	// pairedAfter 与 pairedBefore 匹配原文已在括号中并列写出的折算值，如「133,569.20 万元（约 13.36 亿元）」。
-	pairedAfter     = regexp.MustCompile(`^\s*[（(]\s*(?:约|即|合|折合|折算|约合|约为|为|≈|=)*\s*[+＋\-−–]?[\d,.]+\s*(?:万亿|[万亿元])`)
-	pairedBefore    = regexp.MustCompile(`[\d.]\s*(?:万亿|[万亿])?元?\s*[（(]\s*(?:约|即|合|折合|折算|约合|约为|为|≈|=)*\s*[+＋\-−–]?$`)
+	pairedAfter  = regexp.MustCompile(`^\s*[（(]\s*(?:约|即|合|折合|折算|约合|约为|为|≈|=)*\s*[+＋\-−–]?[\d,.]+\s*(?:万亿|[万亿元])`)
+	pairedBefore = regexp.MustCompile(`[\d.]\s*(?:万亿|[万亿])?元?\s*[（(]\s*(?:约|即|合|折合|折算|约合|约为|为|≈|=)*\s*[+＋\-−–]?$`)
+	// moneyTitleUnit 匹配列名末尾的金额单位，如「利润（万元）」「利润万元」。
+	moneyTitleUnit  = regexp.MustCompile(`\s*(?:[（(]\s*[千百万亿]*元\s*[）)]|[千百万亿]+元)\s*$`)
 	amountClauseEnd = "，。；;！？\n"
 )
 
@@ -45,16 +56,53 @@ var (
 type amountStyle struct {
 	// yuan 要求统一写元；fold 要求满 1 亿时折算为亿；commas 表示金额使用千分位。
 	yuan, fold, commas bool
-	// growth 与 ratios 分别要求增幅类、全部百分比取整。
-	growth, ratios bool
+	// growth、rates 与 ratios 分别要求增幅类、完成率类、全部百分比取整。
+	growth, rates, ratios bool
+	// places 是折亿后的小数位数，没有写明时为 nil；whole 要求满 10 亿时不留小数。
+	places *int
+	whole  bool
 }
 
 // amountStyleOf 从规则与设计思路中读出写法要求。
 func amountStyleOf(texts []string) amountStyle {
 	all := simplify(strings.Join(texts, "\n"))
 	whole := !notWhole.MatchString(all)
-	return amountStyle{yuan: requiresYuan(texts...), fold: foldRule.MatchString(all), commas: !noCommas.MatchString(all),
+	style := amountStyle{yuan: requiresYuan(texts...), fold: foldRule.MatchString(all), commas: !noCommas.MatchString(all),
 		growth: whole && growthWhole.MatchString(all), ratios: whole && ratioWhole.MatchString(all)}
+	for _, m := range rateWhole.FindAllStringSubmatch(all, -1) {
+		style.rates = style.rates || whole && !strings.Contains(m[1], "小数")
+	}
+	if style.fold {
+		style.whole = foldWhole.MatchString(all)
+		if m := foldDecimals.FindStringSubmatch(all); m != nil {
+			places := strings.Index("01234", m[1])
+			if places < 0 {
+				places = map[string]int{"一": 1, "二": 2, "两": 2, "三": 3, "四": 4}[m[1]]
+			}
+			style.places = &places
+		}
+	}
+	return style
+}
+
+// number 按要求写出数字：places 为小数位数，-1 表示保留原有精度；要求不用千分位时去掉逗号。
+func (style amountStyle) number(v *big.Rat, places int) string {
+	text := briefNumber(v, places)
+	if !style.commas {
+		text = strings.ReplaceAll(text, ",", "")
+	}
+	return text
+}
+
+// foldPlaces 返回折亿后应保留的小数位数。规则没有写明时沿用原文的位数，但至少一位，避免 1.2 亿写成 1 亿。
+func (style amountStyle) foldPlaces(yuan float64, decimals int) int {
+	switch {
+	case style.whole && math.Abs(yuan) >= 1e9:
+		return 0
+	case style.places != nil:
+		return *style.places
+	}
+	return max(decimals, 1)
 }
 
 // amountTexts 是核对本单元或本主题金额写法时依据的作者文字。
@@ -136,8 +184,7 @@ func (style amountStyle) amountText(yuan float64, decimals int, suffix bool) (di
 	if !style.yuan {
 		switch {
 		case yuan >= 1e8:
-			// 折成亿后至少保留一位小数，避免 1.2 亿写成 1 亿。
-			scale, unit, decimals = 1e8, "亿", max(decimals, 1)
+			scale, unit, decimals = 1e8, "亿", style.foldPlaces(yuan, decimals)
 		case yuan >= 1e4:
 			scale, unit = 1e4, "万"
 		}
@@ -147,7 +194,7 @@ func (style amountStyle) amountText(yuan float64, decimals int, suffix bool) (di
 	}
 	v := new(big.Rat).SetFloat64(yuan)
 	v.Quo(v, new(big.Rat).SetFloat64(scale))
-	return briefNumber(v, decimals), unit
+	return style.number(v, decimals), unit
 }
 
 // markComputed 为计算工具得出的金额补上单位，否则「157,655.40 万元」写成「157,655.40 元」时无从识别。
@@ -327,6 +374,13 @@ func (l *numberLedger) tidyText(text, header string, cell bool, style amountStyl
 		} else if n.amount() {
 			if total, _ := n.total(); style.fold && !paired && !style.yuan && n.scale == 1e4 && total >= 1e8 {
 				digits, shown = style.amountText(total, n.decimals, yuan)
+			} else if places := style.foldPlaces(total, n.decimals); style.fold && !paired && !style.yuan && n.scale == 1e8 && n.decimals > places {
+				// 已写成亿而小数位多于规则要求的，只收短小数。
+				if v, ok := new(big.Rat).SetString(strings.ReplaceAll(raw, ",", "")); ok {
+					digits = style.number(v, places)
+				}
+			} else if !style.commas && strings.Contains(raw, ",") {
+				digits = strings.ReplaceAll(raw, ",", "")
 			} else if style.commas && !strings.Contains(raw, ",") && n.value >= 1000 {
 				if v, ok := new(big.Rat).SetString(raw); ok {
 					digits = briefNumber(v, n.decimals)
@@ -383,24 +437,100 @@ func (l *numberLedger) missingPercent(n displayedNumber, before, rest string) bo
 	return percent
 }
 
-// wholePercent 按要求把百分数取整。取整后变成 0 的保留原值，否则会把有变化写成没有变化。
+// wholePercent 按要求把百分数取整。增幅取整后变成 0 的保留原值，否则会把有变化写成没有变化；完成率没有这层含义，照常写 0。
 func (style amountStyle) wholePercent(raw, before, header string) string {
-	if !strings.Contains(raw, ".") || !style.growth && !style.ratios {
+	if !style.growth && !style.rates && !style.ratios {
 		return raw
 	}
 	clause := header + before[strings.LastIndexAny(before, amountClauseEnd)+1:]
-	words := ratioWord.FindAllString(clause, -1)
-	if !style.ratios && (len(words) == 0 || !growthWord.MatchString(words[len(words)-1])) {
+	word := ""
+	if words := ratioWord.FindAllString(clause, -1); len(words) > 0 {
+		word = words[len(words)-1]
+	}
+	rate := word == "完成率" || word == "达成率"
+	if !style.ratios && !(style.growth && growthWord.MatchString(word)) && !(style.rates && rate) {
 		return raw
 	}
 	v, ok := new(big.Rat).SetString(strings.ReplaceAll(raw, ",", ""))
 	if !ok {
 		return raw
 	}
-	if whole := briefNumber(v, 0); whole != "0" || v.Sign() == 0 {
+	if !strings.Contains(raw, ".") {
+		if !style.commas {
+			return strings.ReplaceAll(raw, ",", "")
+		}
+		return raw
+	}
+	negative := strings.HasSuffix(strings.TrimSpace(before), "-") || strings.HasSuffix(strings.TrimSpace(before), "−")
+	if whole := style.number(v, 0); whole != "0" || v.Sign() == 0 || rate && !negative {
 		return whole
 	}
 	return raw
+}
+
+// publishedAmountStyle 取出已发布单元对金额与比率写法的要求，依据与 compiledWritingJob 相同：设计思路与各张规则卡片。
+func publishedAmountStyle(design string, opt engine.RuleOptimization) amountStyle {
+	texts := []string{design}
+	for _, group := range [][]engine.RuleCard{opt.LogicCards, opt.StyleCards} {
+		for _, card := range group {
+			texts = append(texts, card.Instruction)
+		}
+	}
+	return amountStyleOf(texts)
+}
+
+// tidyMetrics 按规则整理指标表的「结果」列，返回新的各行，原表不变。各行依次为对象、期间、指标、结果、业务提示，
+// 结果自带单位（1212500.84万元、95.2%），指标名用来判断百分数是增幅还是完成率。
+func (style amountStyle) tidyMetrics(rows [][]string) [][]string {
+	out := make([][]string, len(rows))
+	for i, row := range rows {
+		out[i] = slices.Clone(row)
+		out[i][3] = (&numberLedger{}).tidyText(row[3], row[2], true, style)
+	}
+	return out
+}
+
+// moneyCells 按规则的写法整理结果表中的一列金额，返回表头与各单元格文字。规则要求折亿且列中有满 1 亿的数值时，
+// 单位随每个数值写出，表头不再注明；否则单位写在表头。撰写未通过而改用结果表时，写法须与结论一致。
+func (style amountStyle) moneyCells(title, unit string, cells []string) (string, []string) {
+	money := new(big.Rat).SetInt64(moneyMagnitude(unit))
+	values := make([]*big.Rat, len(cells))
+	fold := false
+	for i, text := range cells {
+		if v, ok := new(big.Rat).SetString(text); ok {
+			values[i] = v
+			yuan, _ := new(big.Rat).Mul(v, money).Float64()
+			fold = fold || style.fold && !style.yuan && math.Abs(yuan) >= 1e8
+		}
+	}
+	named := namedMoneyUnit(title)
+	switch {
+	case fold && named != "":
+		// 列名自带「（万元）」时去掉，避免与数值后的「亿元」矛盾。
+		title = strings.TrimSpace(moneyTitleUnit.ReplaceAllString(title, ""))
+	case !fold && named == "":
+		title += "（" + unit + "）"
+	}
+	out := slices.Clone(cells)
+	for i, v := range values {
+		if v == nil {
+			continue
+		}
+		if !fold {
+			out[i] = style.number(v, -1)
+			continue
+		}
+		total := new(big.Rat).Mul(v, money)
+		yuan, _ := total.Float64()
+		if math.Abs(yuan) < 1e8 {
+			out[i] = style.number(v, -1) + unit
+			continue
+		}
+		// 没有写明位数时最多两位，避免把来源的长小数带进表格。
+		_, fraction, _ := strings.Cut(formatRatValue(v), ".")
+		out[i] = style.number(total.Quo(total, big.NewRat(1e8, 1)), style.foldPlaces(yuan, min(len(fraction), 2))) + "亿元"
+	}
+	return title, out
 }
 
 // amountConflictNote 说明单位写错的数字及其正确写法。

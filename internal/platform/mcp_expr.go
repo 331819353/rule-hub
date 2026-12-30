@@ -50,7 +50,7 @@ func exprRewriteHint(err error, condition bool) error {
 //	round(x[, n])             round half away from zero to n decimals (default 0)
 //	abs(x)                    absolute value
 //	pct(a, b)                 a / b * 100 (share of a in b, in percent)
-//	growth(a, b)              (a - b) / b * 100 (change of a over base b, in percent)
+//	growth(a, b)              (a - b) / |b| * 100 (change of a over base b, in percent)
 //	min(a, …) / max(a, …)     smallest / largest of the arguments
 //	range_min(i, j, a1, …, an) smallest of a_i … a_j (1-based, inclusive),
 //	range_max(i, j, a1, …, an) largest: e.g. the months before the current one
@@ -331,7 +331,8 @@ func (n mcpExprCall) eval(row body) (*big.Rat, bool) {
 			return nil, false
 		}
 		if n.name == "growth" {
-			a = new(big.Rat).Sub(a, b)
+			// 除以基期的绝对值，与指标同环比、compare_period 一致：基期亏损时，减亏或扭亏为正，增亏为负。
+			a, b = new(big.Rat).Sub(a, b), new(big.Rat).Abs(b)
 		}
 		out := new(big.Rat).Quo(a, b)
 		return out.Mul(out, big.NewRat(100, 1)), true

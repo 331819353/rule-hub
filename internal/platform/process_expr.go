@@ -784,13 +784,15 @@ func (c *processCompiler) call(n mcpExprCall) (out processValue, err error) {
 	case "abs":
 		out.num = list[0].Abs()
 	case "pct", "growth":
-		a := list[0]
+		a, base := list[0], list[1]
 		if n.name == "growth" {
-			if a, err = a.Add("-", list[1]); err != nil {
+			if a, err = a.Add("-", base); err != nil {
 				return out, err
 			}
+			// 与 mcp_expr.go 的直接求值一致，除以基期的绝对值。
+			base = base.Abs()
 		}
-		if a, err = quotient(a, list[1]); err != nil {
+		if a, err = quotient(a, base); err != nil {
 			return out, err
 		}
 		hundred, _ := datafusion.Constant(big.NewRat(100, 1))

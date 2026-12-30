@@ -152,7 +152,7 @@ func TestMixedUnitGrowth(t *testing.T) {
 func TestFallbackTableShowsUnits(t *testing.T) {
 	in := amountInput()
 	all, _ := replayedOutputs([]*processedDataset{{ID: "p1", Name: "利润", Dataset: "x", Rows: in.Rows, Columns: in.Columns}})
-	section := detailSection(all[0], nil)
+	section := detailSection(all[0], nil, amountStyle{commas: true})
 	if section.Columns[1] != "利润（元）" || section.Rows[0][1] != "-11,719" {
 		t.Errorf("%q %q", section.Columns, section.Rows)
 	}
