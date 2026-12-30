@@ -632,7 +632,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		optimization: opt,
 		fullRows:     true,
 		scripts:      scripts,
-		params:       resolveUnitParameters(cfg, rq.tenant.ParameterAssets, input.Params),
+		params:       resolveUnitParameters(cfg, rq.tenant.ParameterAssets, input.Params, nil),
 		meta: mcpSessionMeta{
 			TenantID:     rq.tenant.ID,
 			Actor:        rq.account.user,

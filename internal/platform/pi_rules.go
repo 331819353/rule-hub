@@ -1100,7 +1100,7 @@ func sanitizeRuleAssertions(result *engine.RuleOptimization, fields map[string]o
 // name and description, not values), so statements can refer to the
 // request's values as {param:code}.
 func polishParameters(cfg engine.Config, assets map[string]parameterAsset) []body {
-	params := resolveUnitParameters(cfg, assets, nil)
+	params := resolveUnitParameters(cfg, assets, nil, nil)
 	out := make([]body, 0, len(params))
 	for _, p := range params {
 		entry := body{"code": p.Code, "name": p.Name, "description": p.Description}

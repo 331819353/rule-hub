@@ -732,7 +732,7 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 		report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: f.ID, SectionCode: f.Section, Values: map[string]string{"指标": f.Definition, "期间": f.Period, "结果": f.DisplayValue}})
 	}
 	unit.Report = report
-	unit.material = compiledWritingJob(in.unit.Title, unit.design, effective, block, result.tables, resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params))
+	unit.material = compiledWritingJob(in.unit.Title, unit.design, effective, block, result.tables, resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params, in.explicit))
 	// 发布时确认过设计思路的章节，另由智能体依据这些结果撰写结论；指标表留作核对与回退。
 	if slices.Contains(plan.Written, in.unit.Code) {
 		unit.analysis = unit.material
@@ -777,7 +777,7 @@ func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclu
 	block := topicConclusionBlock{Heading: unit.Unit, Layout: "table", Columns: []string{"数据集", "授权记录数"}}
 	report := &topicConclusionReport{Title: unit.Unit, Method: "compiled"}
 	unit.design = in.cfg.AnalysisMarkdown
-	unit.material = &unitAnalysisJob{title: unit.Unit, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
+	unit.material = &unitAnalysisJob{title: unit.Unit, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params, in.explicit)}
 	statements := configUnitStatements(in.cfg, unit.design)
 	var markers []effectSample
 	for i, ds := range sceneDatasets(in.cfg) {

@@ -77,8 +77,10 @@ func (q conclusionQuery) resultPage(output serviceOutput) (resultPage, error) {
 
 // conclusionPlan 保存当前请求校验后的查询、授权范围和版本证据，分支只读取各自的参数。
 type conclusionPlan struct {
-	topic    topicConfig
-	params   map[string]any
+	topic  topicConfig
+	params map[string]any
+	// explicit 是调用方实际传入的参数编码；params 中的其余取值来自默认值。
+	explicit map[string]bool
 	sections []plannedConclusionSection
 	resolved []reference
 }
@@ -190,7 +192,7 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 		return nil, firstUnavailable
 	}
 
-	return &conclusionPlan{topic: topic, params: params, sections: planned, resolved: resolved}, nil
+	return &conclusionPlan{topic: topic, params: params, explicit: explicit, sections: planned, resolved: resolved}, nil
 }
 
 // queryRuleResults validates the request and authorization up front (returning
@@ -320,7 +322,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		scene := plan.scene
 		if topic.Compiled != nil {
 			started := time.Now()
-			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, actor: caller, selected: plan.datasets, allRows: output != outputConclusions})
+			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, explicit: execution.explicit, actor: caller, selected: plan.datasets, allRows: output != outputConclusions})
 			// 没有规则的单元不经过算子链路，不计入执行记录。
 			if hasRulePackage(rule) {
 				s.saveChainRun(&workRQ, chainRun{chainRunStats: outcome.run, Kind: chainRunService, Scene: entry.Scene, Topic: topicCode, Actor: caller.ID, ActorName: caller.Name,
@@ -361,7 +363,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			logic:        scene.AgentLogicRules,
 			style:        scene.AgentStyleRules,
 			optimization: &opt,
-			params:       resolveUnitParameters(scene, workRQ.tenant.ParameterAssets, params),
+			params:       resolveUnitParameters(scene, workRQ.tenant.ParameterAssets, params, execution.explicit),
 			meta: mcpSessionMeta{
 				TenantID:      workRQ.tenant.ID,
 				Actor:         caller.ID,

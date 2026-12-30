@@ -537,7 +537,7 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 		payload["uniqueKeyNotice"] = "uniqueKey 是平台在编排前锁定的唯一键：fields 合起来只对应一行，source=none 表示没有。join 的 on 必须包含对方的唯一键，compare_period 的 partitionBy 加 period 必须包含当前数据的唯一键；本次数据没有重复不代表以后不会重复。缺少的字段优先加入关联键，或按规则 filter 到单一取值；规则允许合并这些维度时才先 aggregate。"
 	}
 	if len(job.params) > 0 {
-		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在加工步骤与 query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
+		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为默认值；value 为空表示本次没有限定该参数；有 datasetValues 时各数据集使用的默认值不同，以其中写明的为准）。说明本次入参时只写这里的取值，设计思路或规则文字中作为条件、举例出现的取值不是本次入参。规则提到的“当前产业”“分析月份”等以此为准：在加工步骤与 query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
 	}
 	if len(job.missing) > 0 {
 		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"

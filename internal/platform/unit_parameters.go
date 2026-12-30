@@ -27,6 +27,8 @@ type unitParameter struct {
 	Value       any    `json:"value"`
 	// Source is "input" for a caller value and "default" for the asset default.
 	Source string `json:"source"`
+	// DatasetValues 只在各数据集的默认值不同时填写，说明每个数据集实际使用的取值。
+	DatasetValues map[string]any `json:"datasetValues,omitempty"`
 }
 
 // paramRefPattern matches {param:code} and {param:code.part}.
@@ -70,29 +72,112 @@ func shiftParamDate(v string, m []string, months int) string {
 	return out + v[len(m[0]):]
 }
 
-// resolveUnitParameters lists the parameters a unit configuration binds
-// (unifiedParameterBindings, including context-only bindings without
-// fields) with their effective values: explicit[code] when the request
-// carries it, else the asset's default. Parameters without either are listed
-// with a null value so the agent knows the request left them open.
-func resolveUnitParameters(cfg engine.Config, assets map[string]parameterAsset, explicit map[string]any) []unitParameter {
-	out := make([]unitParameter, 0, len(cfg.UnifiedParameterBindings))
-	seen := map[string]bool{}
+// unitParameterUse 记录单元怎样使用一个统一参数：读取它的数据集，以及数据集为它单独设置的默认值。
+type unitParameterUse struct {
+	id       string
+	datasets []string
+	defaults map[string]any
+}
+
+// read 登记一个读取该参数的数据集；value 为该数据集的默认值，没有时为 nil。同一数据集多次引用时以先写的默认值为准。
+func (u *unitParameterUse) read(dataset string, value any) {
+	if !slices.Contains(u.datasets, dataset) {
+		u.datasets = append(u.datasets, dataset)
+	}
+	if _, stated := u.defaults[dataset]; !stated && value != nil {
+		u.defaults[dataset] = value
+	}
+}
+
+// unitParameterUses 按配置顺序列出单元使用的统一参数：统一参数绑定（含不关联字段、只供分析参考的）、
+// 接口数据集的可控入参，以及接口入参过滤引用的参数。
+func unitParameterUses(cfg engine.Config) []*unitParameterUse {
+	var uses []*unitParameterUse
+	use := func(id string) *unitParameterUse {
+		if i := slices.IndexFunc(uses, func(u *unitParameterUse) bool { return u.id == id }); i >= 0 {
+			return uses[i]
+		}
+		uses = append(uses, &unitParameterUse{id: id, defaults: map[string]any{}})
+		return uses[len(uses)-1]
+	}
 	for _, binding := range cfg.UnifiedParameterBindings {
-		asset, ok := assets[binding.ParameterID]
+		u := use(binding.ParameterID)
+		for _, target := range binding.Bindings {
+			u.read(target.DatasetID, target.Default)
+		}
+	}
+	for _, ds := range sceneDatasets(cfg) {
+		for _, param := range ds.APIInputParams {
+			for _, id := range param.ParameterIDs {
+				use(id).read(ds.DatasetID, param.Defaults[id])
+			}
+		}
+		for _, id := range ds.APIParameterIDs() {
+			use(id).read(ds.DatasetID, nil)
+		}
+	}
+	return uses
+}
+
+// settle 得出调用方没有传入时参数的取值。shared 是参数库（或发行版）的默认值，没有时为 nil。
+// 数据集自己的默认值优先，与读取数据时相同；各数据集取值不同时没有唯一的取值，沿用 shared，
+// 并另外返回每个数据集实际使用的取值，键为数据集名称，未命名时为编号。
+func (u *unitParameterUse) settle(cfg engine.Config, shared any) (any, map[string]any) {
+	if len(u.defaults) == 0 {
+		return shared, nil
+	}
+	values, first, same := map[string]any{}, any(nil), true
+	for i, id := range u.datasets {
+		value, stated := u.defaults[id]
+		if !stated {
+			value = shared
+		}
+		if i == 0 {
+			first = value
+		}
+		same = same && fingerprint(value) == fingerprint(first)
+		name := id
+		if ds, ok := datasetByID(cfg, id); ok && ds.Name != "" {
+			name = ds.Name
+		}
+		if _, taken := values[name]; taken {
+			name += "（" + id + "）"
+		}
+		values[name] = value
+	}
+	if same {
+		return first, nil
+	}
+	return shared, values
+}
+
+// resolveUnitParameters 列出单元使用的参数及本次实际生效的取值，供智能体引用与撰写结论，取值次序与读取数据时一致：
+// 调用方传入的值、数据集默认值、参数库默认值。values 可能已补上默认值，given 指明其中由调用方传入的参数编码，
+// 为 nil 时视为全部由调用方传入。没有取值的参数同样列出，取值为空，使智能体知道本次没有限定它。
+func resolveUnitParameters(cfg engine.Config, assets map[string]parameterAsset, values map[string]any, given map[string]bool) []unitParameter {
+	uses := unitParameterUses(cfg)
+	out := make([]unitParameter, 0, len(uses))
+	seen := map[string]bool{}
+	for _, use := range uses {
+		asset, ok := assets[use.id]
 		if !ok || seen[asset.Code] {
 			continue
 		}
 		seen[asset.Code] = true
 		p := unitParameter{Code: asset.Code, Name: asset.Name, Description: asset.Description}
-		if v, ok := explicit[asset.Code]; ok && v != nil {
-			p.Value, p.Source = v, "input"
-		} else if len(asset.Default) > 0 {
-			var v any
-			decoder := json.NewDecoder(bytes.NewReader(asset.Default))
-			decoder.UseNumber()
-			if decoder.Decode(&v) == nil && v != nil {
-				p.Value, p.Source = v, "default"
+		value := values[asset.Code]
+		if value != nil && (given == nil || given[asset.Code]) {
+			p.Value, p.Source = value, "input"
+		} else {
+			if value == nil && len(asset.Default) > 0 {
+				decoder := json.NewDecoder(bytes.NewReader(asset.Default))
+				decoder.UseNumber()
+				if decoder.Decode(&value) != nil {
+					value = nil
+				}
+			}
+			if p.Value, p.DatasetValues = use.settle(cfg, value); p.Value != nil || p.DatasetValues != nil {
+				p.Source = "default"
 			}
 		}
 		out = append(out, p)

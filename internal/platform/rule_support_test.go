@@ -265,7 +265,7 @@ func TestUnitParametersResolveAndSubstitute(t *testing.T) {
 	cfg := engine.Config{UnifiedParameterBindings: []engine.UnifiedParameterBinding{
 		{ParameterID: "p_month"}, {ParameterID: "p_bu"}, {ParameterID: "p_rate"}, {ParameterID: "p_bu"},
 	}}
-	params := resolveUnitParameters(cfg, assets, map[string]any{"industry": "BU0103"})
+	params := resolveUnitParameters(cfg, assets, map[string]any{"industry": "BU0103"}, nil)
 	byCode := map[string]unitParameter{}
 	for _, p := range params {
 		byCode[p.Code] = p
