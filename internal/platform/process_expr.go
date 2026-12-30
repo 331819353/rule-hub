@@ -102,7 +102,7 @@ func (c *processCompiler) text(cell *processCell, kind byte) (string, error) {
 	const none = "CAST(NULL AS VARCHAR)"
 	switch cell.form {
 	case cellNumber, cellCount:
-		if kind == codeText {
+		if kind == codeText || kind == codeOrder {
 			return none, nil
 		}
 		num := "CAST(" + cell.sql + " AS VARCHAR)"
@@ -146,7 +146,7 @@ func (c *processCompiler) text(cell *processCell, kind byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if kind == codeText && !col.text {
+	if (kind == codeText || kind == codeOrder) && !col.text {
 		return none, nil
 	}
 	if cell.form == cellLiteral {
@@ -361,10 +361,15 @@ func (c *processCompiler) compareCells(a *processCell, op string, b *processCell
 		return "", err
 	}
 	if s.text || t.text {
-		if l, err = c.text(a, codeWhole); err != nil {
+		// 两侧都没有数值时可按期间补零后的写法比较；含数值时须用全部取值的文字。
+		kind := byte(codeWhole)
+		if !s.number && !t.number {
+			kind = codeOrder
+		}
+		if l, err = c.text(a, kind); err != nil {
 			return "", err
 		}
-		if r, err = c.text(b, codeWhole); err != nil {
+		if r, err = c.text(b, kind); err != nil {
 			return "", err
 		}
 		out += ", (" + l + " " + sign + " " + r + ")"
@@ -513,7 +518,7 @@ func (c *processCompiler) compare(cell *processCell, op string, target any) (str
 	if x == nil {
 		kind := byte(codeWhole)
 		if !t.number {
-			kind = codeText
+			kind, literal = codeOrder, datafusion.Text(orderText(fmt.Sprint(target)))
 		}
 		sql, err := c.text(cell, kind)
 		return "(" + sql + " " + op + " " + literal + ")", err

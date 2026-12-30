@@ -163,6 +163,8 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 type orderSpec struct {
 	field string
 	desc  bool
+	// nullsLast 表示升序时空值也排在最后；降序时空值本来就在最后。
+	nullsLast bool
 }
 
 // resolveOrder resolves orderBy entries against the working columns.
@@ -178,13 +180,19 @@ func resolveOrder(columns []engine.Column, sample []body, orderBy []mcpDatasetOr
 		if dir != "" && dir != "asc" && dir != "desc" {
 			return nil, nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
 		}
-		specs = append(specs, orderSpec{field: field, desc: dir == "desc"})
-		if dir == "" {
-			dir = "asc"
-		}
-		detail = append(detail, body{"field": field, "direction": dir})
+		specs = append(specs, orderSpec{field: field, desc: dir == "desc", nullsLast: o.Nulls == "last"})
+		detail = append(detail, orderDetailOf(field, dir, o.Nulls))
 	}
 	return specs, detail, nil
+}
+
+// orderDetailOf 是一项排序在步骤说明中的写法；只有指定空值在最后时才写出 nulls，已有步骤的说明不变。
+func orderDetailOf(field, dir, nulls string) body {
+	out := body{"field": field, "direction": cmp.Or(dir, "asc")}
+	if nulls == "last" {
+		out["nulls"] = nulls
+	}
+	return out
 }
 
 // resolveFieldList resolves a list of field names (deduplicated).

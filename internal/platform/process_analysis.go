@@ -214,9 +214,14 @@ func (c *processCompiler) comparePeriod(atom *processAtom) error {
 	if err != nil {
 		return err
 	}
-	prev := "rh_scalar(" + datafusion.Text(kind) + ",make_array(" + now + "))"
+	// 期间写成日期、但全部是月初或全部是月末时，每个日期代表一个月，上一期是上个月而不是前一天。
+	// 只有一个日期时无从判断，按日处理。
 	live := c.live()
-	if c.rel.from, err = c.build.Emit("SELECT " + strings.Join(live, ", ") + ", o, " + g + " AS g, COALESCE(" + now + ", '') AS p, " + prev +
+	c.store("SELECT " + strings.Join(live, ", ") + ", o, " + now + " AS now, rh_scalar('process_e',make_array(" + now + ")) AS edge FROM " + c.rel.from)
+	c.store("SELECT *, CASE WHEN MIN(edge) OVER () = MAX(edge) OVER () AND MIN(now) OVER () <> MAX(now) OVER () THEN MIN(edge) OVER () ELSE 'day' END AS grain FROM " + c.rel.from)
+	now = "now"
+	prev := "rh_scalar(" + datafusion.Text(kind) + ",make_array(now, grain))"
+	if c.rel.from, err = c.build.Emit("SELECT " + strings.Join(live, ", ") + ", o, " + g + " AS g, COALESCE(rh_scalar('process_k',make_array(" + now + ")), '') AS p, " + prev +
 		" AS q, CAST(ROW_NUMBER() OVER (ORDER BY o) AS BIGINT) AS pos FROM " + c.rel.from); err != nil {
 		return err
 	}
@@ -412,5 +417,5 @@ func duplicatePeriodError(first, again int, row body, fields []string) error {
 
 // unknownPeriodError 说明期间字段没有可识别的取值。
 func unknownPeriodError(field string) error {
-	return fmt.Errorf("period field %q: no value is a recognized period (YYYY, YYYY-MM, YYYYMM, YYYY年MM月, YYYY-Www, YYYYQn, YYYY-MM-DD)", field)
+	return fmt.Errorf("period field %q: no value is a recognized period (YYYY, YYYY-MM, YYYYMM, YYYY年MM月, YYYY-Www, YYYYQn, YYYY-MM-DD, YYYYMMDD)", field)
 }

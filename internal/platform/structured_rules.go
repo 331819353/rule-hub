@@ -672,20 +672,12 @@ func (c *structuredCompiler) step(op string) mcpProcessStep {
 }
 
 // arithmetic 在当前字段上派生两项（字段、其他指标或固定数值）的运算结果，返回列名与需要追加的步骤；
-// 同一运算只派生一次。name 不为空时用作列名。
+// 同一运算只派生一次。name 不为空时用作列名。引用其他指标时代入它的算式一次算完（见 sideExpr）。
 func (c *structuredCompiler) arithmetic(s engine.StructuredSubject, name string, frame *structuredFrame) (string, []mcpProcessStep) {
-	left := c.sideColumn(structuredOperand{s.Aggregation, s.FieldID, s.Where})
 	if s.Operator == "" {
-		return left, nil
+		return c.sideColumn(structuredOperand{s.Aggregation, s.FieldID, s.Where}), nil
 	}
-	right := "{" + c.sideColumn(structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere}) + "}"
-	if number, ok := s.Constant(); ok {
-		// 负数加括号，避免与前面的运算符连在一起。
-		if right = number; strings.HasPrefix(number, "-") {
-			right = "(" + number + ")"
-		}
-	}
-	expr := "{" + left + "} " + s.Operator + " " + right
+	expr := c.formula(s)
 	if existing, ok := frame.derived[expr]; ok && name == "" {
 		return existing, nil
 	}
@@ -696,6 +688,33 @@ func (c *structuredCompiler) arithmetic(s engine.StructuredSubject, name string,
 	return column, []mcpProcessStep{step}
 }
 
+// formula 是两项运算的算式。
+func (c *structuredCompiler) formula(s engine.StructuredSubject) string {
+	right, constant := s.Constant()
+	switch {
+	case !constant:
+		right = c.sideExpr(structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere})
+	case strings.HasPrefix(right, "-"):
+		// 负数加括号，避免与前面的运算符连在一起。
+		right = "(" + right + ")"
+	}
+	return c.sideExpr(structuredOperand{s.Aggregation, s.FieldID, s.Where}) + " " + s.Operator + " " + right
+}
+
+// sideExpr 是运算一侧在算式中的写法。引用由运算得出的指标时代入它的算式：结果列只保留 6 位小数，
+// 很小的比值（如 数量 ÷ 销售额）再参与运算会把误差放大到看得见。算式过长时改为引用结果列。
+func (c *structuredCompiler) sideExpr(o structuredOperand) string {
+	if id, ok := strings.CutPrefix(o.field, engine.StructuredMetricRef); ok {
+		if expr := c.metrics[id].expr; expr != "" && len(expr) < structuredExprLimit {
+			return "(" + expr + ")"
+		}
+	}
+	return "{" + c.sideColumn(o) + "}"
+}
+
+// structuredExprLimit 是代入其他指标时算式的最大长度，防止层层引用使算式无限变长。
+const structuredExprLimit = 600
+
 // match 把一个条件落到字段 field 上。排名条件需要先写出名次，这一步随 pre 返回。suffix 是条件在规则中的路径。
 func (c *structuredCompiler) match(operator string, value, upper any, numeric bool, field string, frame *structuredFrame, suffix string) (pre []mcpProcessStep, m structuredMatch) {
 	one := func(op string, v any) mcpDatasetFilter { return mcpDatasetFilter{Field: field, Op: op, Value: v} }
@@ -705,10 +724,7 @@ func (c *structuredCompiler) match(operator string, value, upper any, numeric bo
 	case op == engine.StructuredOpTop || op == engine.StructuredOpBottom:
 		n, _ := engine.WholeNumber(value)
 		rank := frame.add(field + map[bool]string{true: "名次", false: "倒数名次"}[op == engine.StructuredOpTop])
-		window := c.step("window")
-		window.OrderBy = []mcpDatasetOrder{{Field: field, Direction: map[bool]string{true: "desc", false: "asc"}[op == engine.StructuredOpTop]}}
-		window.Windows = []mcpWindowFunc{{Alias: rank, Fn: "rank"}}
-		pre = append(pre, window)
+		pre = append(pre, c.rankSteps(field, rank, op == engine.StructuredOpTop, nil, frame)...)
 		m.hit = []mcpDatasetFilter{{Field: rank, Op: "lte", Value: n}}
 		m.miss = []mcpDatasetFilter{{Field: rank, Op: "gt", Value: n}}
 	case op == engine.StructuredOpBetween:
@@ -736,6 +752,20 @@ func (c *structuredCompiler) match(operator string, value, upper any, numeric bo
 		}
 	}
 	return pre, m
+}
+
+// rankSteps 在 partition 相同的行之间按 field 写出名次列 alias，descending 为真时最大的排第 1。
+// 空值没有可比的数值：排在最后，不占名次，自己的名次也为空（先排到辅助列，再只取有数值的），因此「排名后 3 名」不会选出没有数据的对象。
+func (c *structuredCompiler) rankSteps(field, alias string, descending bool, partition []string, frame *structuredFrame) []mcpProcessStep {
+	window := c.step("window")
+	window.PartitionBy = partition
+	window.OrderBy = []mcpDatasetOrder{{Field: field, Direction: map[bool]string{true: "desc", false: "asc"}[descending], Nulls: "last"}}
+	raw := frame.helper(alias + "计算")
+	window.Windows = []mcpWindowFunc{{Alias: raw, Fn: "rank"}}
+	blank := c.step("derive")
+	blank.Field = alias
+	blank.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{{Field: field, Op: "is_not_null"}}, Match: "all", Value: "{" + raw + "}"}}
+	return []mcpProcessStep{window, blank}
 }
 
 // act 按动作生成步骤：保留按命中条件筛选，过滤按相反条件筛选，标记新增一列「是」「否」。
@@ -766,6 +796,8 @@ type structuredTarget struct {
 	text    string
 	// kind 是字段类型，按时间范围筛选时据此确定日期的写法。
 	kind string
+	// expr 是指标由两项运算得出时的算式，供引用它的指标代入；没有运算或带变换时为空。
+	expr string
 }
 
 // analysisState 是编译一条分析规则时的状态：当前字段、各指标的结果列，以及按字段标识可引用的列。
@@ -838,10 +870,11 @@ func (c *structuredCompiler) group(st *analysisState, g engine.StructuredGroup, 
 			return nil, nil, "", "", false
 		}
 		if t.Base != nil {
-			filter, words, valid := c.baseTerm(st, t, target, at)
+			steps, filter, words, valid := c.baseTerm(st, t, target, at)
 			if !valid {
 				return nil, nil, "", "", false
 			}
+			pre = append(pre, steps...)
 			hit, texts = append(hit, filter), append(texts, target.text+words)
 			continue
 		}
@@ -914,6 +947,8 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		frame.fields = append(frame.fields, col.Field)
 	}
 	st := &analysisState{rule: rule, frame: frame, metrics: map[string]structuredTarget{}, scores: map[string]structuredTarget{}, grouped: rule.Grouped()}
+	// rounds 是把占比取整到两位小数的步骤，放在最后：条件、排序与其他指标都用未取整的数值，接近界限时不会因取整误判。
+	var rounds []mcpProcessStep
 	c.metrics = st.metrics
 	var parts []string
 	parts = append(parts, c.relatedText()...)
@@ -982,7 +1017,13 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 				c.fail(at+"/name", "指标名称「%s」与已有字段重名，请换一个名称", m.Name)
 			}
 			rename := c.step("derive")
-			rename.Field, rename.Expr = frame.add(m.Name), "{"+column+"}"
+			rename.Field = frame.add(m.Name)
+			if c.numericSubject(m.StructuredSubject) {
+				rename.Expr = "{" + column + "}"
+			} else {
+				// 算式只算数值，文字与日期（如「最近月份」）用算式复制会变成空值，改为有值时直接取原值。
+				rename.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{{Field: column, Op: "is_not_null"}}, Match: "all", Value: "{" + column + "}"}}
+			}
 			derive, column = append(derive, rename), rename.Field
 		}
 		steps = append(steps, derive...)
@@ -992,6 +1033,9 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		}
 		numeric := c.numericSubject(m.StructuredSubject)
 		target := structuredTarget{column: column, numeric: numeric, text: "「" + column + "」"}
+		if m.Operator != "" && m.Transform == "" {
+			target.expr = c.formula(m.StructuredSubject)
+		}
 		if m.Operator == "" && m.Transform == "" && (m.Aggregation == engine.StructuredAggMax || m.Aggregation == engine.StructuredAggMin) {
 			target.kind = c.byID[m.FieldID].Type
 		}
@@ -1011,18 +1055,15 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 					suffix = shareSuffix(period != "")
 				}
 				target.column = frame.add(column + suffix)
-				if m.Transform == engine.StructuredTransformShare {
+				if m.Transform == engine.StructuredTransformRank {
+					steps = append(steps, c.rankSteps(column, target.column, true, window.PartitionBy, frame)...)
+				} else {
 					window.Windows = []mcpWindowFunc{{Alias: target.column, Fn: "share", Field: column}}
 					// 占比是百分数，保留两位小数便于阅读。
 					round := c.step("derive")
 					round.Field, round.Expr = target.column, "round({"+target.column+"}, 2)"
-					steps = append(steps, window, round)
-					break
-				} else {
-					window.OrderBy = []mcpDatasetOrder{{Field: column, Direction: "desc"}}
-					window.Windows = []mcpWindowFunc{{Alias: target.column, Fn: "rank"}}
+					steps, rounds = append(steps, window), append(rounds, round)
 				}
-				steps = append(steps, window)
 			case engine.StructuredTransformCumulative:
 				target.column = frame.add(column + "累计")
 				window.PartitionBy, window.OrderBy = others, []mcpDatasetOrder{{Field: period, Direction: "asc"}}
@@ -1068,7 +1109,7 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 			parts = append(parts, texts...)
 		}
 	}
-	// 括号的判断列只用于计算，不留在结果中。
+	// 括号的判断列与名次的计算列只用于计算，不留在结果中。
 	if slices.ContainsFunc(frame.fields, func(name string) bool { return slices.Contains(frame.helpers, name) }) {
 		frame.fields = slices.DeleteFunc(frame.fields, func(name string) bool { return slices.Contains(frame.helpers, name) })
 		keep := c.step("select")
@@ -1084,7 +1125,7 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 				continue
 			}
 			direction := cmp.Or(o.Direction, "desc")
-			sort.OrderBy = append(sort.OrderBy, mcpDatasetOrder{Field: target.column, Direction: direction})
+			sort.OrderBy = append(sort.OrderBy, mcpDatasetOrder{Field: target.column, Direction: direction, Nulls: "last"})
 			texts = append(texts, target.text+map[bool]string{true: "降序", false: "升序"}[direction == "desc"])
 		}
 		if len(sort.OrderBy) > 0 {
@@ -1097,6 +1138,10 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		limit.Count = rule.Limit
 		steps = append(steps, limit)
 		parts = append(parts, fmt.Sprintf("取前 %d 行", rule.Limit))
+	}
+	steps = append(steps, rounds...)
+	if len(steps) > mcpProcessStepLimit {
+		c.fail("/parts", "这个数据集的规则过多，超出一次可以计算的 %d 步：请减少规则，或再添加一次数据集分开配置", mcpProcessStepLimit)
 	}
 	if len(steps) == 0 && len(c.issues) == 0 {
 		// 没有任何计算与判断时，结果就是数据集的明细，输出哪些字段由输出设置决定。

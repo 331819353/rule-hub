@@ -110,10 +110,25 @@ func shareBases(in conclusionDatasetInput) map[string]*big.Rat {
 	return out
 }
 
+// configuredShares 找出规则已求出的占比列（列名以 shareSuffix 结尾）。它们的分母是结果筛选之前的全部对象。
+func configuredShares(columns []engine.Column) []string {
+	var out []string
+	for _, c := range columns {
+		if strings.HasSuffix(c.Field, shareSuffix(false)) || strings.HasSuffix(c.Field, shareSuffix(true)) {
+			out = append(out, c.Field)
+		}
+	}
+	return out
+}
+
 // overallShares 给出可相加的列中各行占整体的百分比，行序与结果一致。整体不等于各行之和的列（去重计数、均值）不给出。
 func overallShares(in conclusionDatasetInput) map[string][]*big.Rat {
 	bases := shareBases(in)
 	if len(bases) == 0 || len(in.Rows) > overallShareRows {
+		return nil
+	}
+	// 规则已按筛选之前的全部对象求出占比时，不再给出占入选合计的比例：两份占比分母不同，撰写时会用错（只剩一个对象时总是 100%）。
+	if len(in.overall) == 0 && len(configuredShares(in.Columns)) > 0 {
 		return nil
 	}
 	out := map[string][]*big.Rat{}
@@ -162,6 +177,11 @@ func (l *numberLedger) addOverall(in conclusionDatasetInput, kind, prefix string
 	}
 }
 
+// configuredShareNotice 说明规则求出的占比列以什么为分母、撰写时如何引用。
+func configuredShareNotice(columns []string) string {
+	return "「" + strings.Join(columns, "」「") + "」是规则求出的占比，分母是筛选之前的全部对象：写占比时引用这些列并照列名写明基数，不要改算成占入选对象的比例。"
+}
+
 // overallContext 是返回给智能体的整体值与占比，数值按两位小数以内展示。没有可用值时返回 nil。
 func overallContext(in conclusionDatasetInput) body {
 	bases := shareBases(in)
@@ -175,6 +195,9 @@ func overallContext(in conclusionDatasetInput) body {
 	out := body{"values": values, "notice": "各对象合并后按同一口径重算的整体值，已登记为可引用的数字：写「整体」「合计」或与整体比较时直接使用，不要用各行平均代替，也无需再用 compute 计算。"}
 	if len(in.overall) == 0 {
 		out["notice"] = "values 只是入选对象的合计，不是全部范围的总数；已登记为可引用的数字，写「入选对象合计」及其占比时直接使用，无需再用 compute 计算。"
+		if list := configuredShares(in.Columns); len(list) > 0 {
+			out["notice"] = "values 只是入选对象的合计，不是全部范围的总数。" + configuredShareNotice(list)
+		}
 	}
 	if shares := overallShares(in); len(shares) > 0 {
 		shown := map[string][]string{}

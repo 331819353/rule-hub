@@ -279,7 +279,7 @@ func readsNumber(step processedStepLog, p *processedDataset) bool {
 			return false
 		}
 		return slices.ContainsFunc(p.Rows, func(row body) bool {
-			_, ok := new(big.Rat).SetString(fmt.Sprint(row[c.Field]))
+			_, ok := parseMCPRat(row[c.Field])
 			return ok
 		})
 	})

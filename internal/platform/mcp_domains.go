@@ -1009,7 +1009,7 @@ func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit i
 		resp["overall"] = overall
 	}
 	if result.selection != "" {
-		resp["selection"] = selectionNotice(result.selection)
+		resp["selection"] = selectionNotice(result.selection, result.Columns)
 	}
 	if len(composed) > 0 {
 		resp["composed"] = "与组合算子「" + strings.Join(composed, "」「") + "」相同的内置步骤已由平台换成该算子，结果逐行一致，无需重新加工。"

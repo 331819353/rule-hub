@@ -129,7 +129,7 @@ func (h *analysisTopicMCPHandler) materialEntries() []body {
 			entries[len(entries)-1]["scope"] = in.scope
 		}
 		if in.selection != "" {
-			entries[len(entries)-1]["selection"] = selectionNotice(in.selection)
+			entries[len(entries)-1]["selection"] = selectionNotice(in.selection, in.Columns)
 		}
 	}
 	return entries

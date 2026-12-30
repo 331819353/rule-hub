@@ -121,7 +121,7 @@ func (h *ruleConfigMCPHandler) resultPreviews(include func(*processedDataset) bo
 			entry["grain"], entry["usedBy"] = output.Grain, output.UsedBy
 		}
 		if p.selection != "" {
-			entry["selection"] = selectionNotice(p.selection)
+			entry["selection"] = selectionNotice(p.selection, p.Columns)
 		}
 		results = append(results, entry)
 	}

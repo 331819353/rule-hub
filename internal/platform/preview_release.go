@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -281,7 +280,7 @@ func replayFacts(section, id string, d detailOutput) []engine.VerifiedFact {
 				continue
 			}
 			text := detailCell(row[j])
-			if _, numeric := new(big.Rat).SetString(text); numeric {
+			if _, numeric := parseMCPRat(text); numeric {
 				facts = append(facts, fact(fmt.Sprintf("%d/%d", i, j), name, name+" · "+c.Name, text, d.units[c.ID]))
 			}
 		}

@@ -44,6 +44,8 @@ type mcpDatasetMetric struct {
 type mcpDatasetOrder struct {
 	Field     string `json:"field"`
 	Direction string `json:"direction,omitempty"`
+	// Nulls 为 last 时空值总在最后；为空时空值小于任何取值，即升序在前、降序在后。
+	Nulls string `json:"nulls,omitempty"`
 }
 
 type mcpQueryDatasetArgs struct {
@@ -492,6 +494,29 @@ func isString(v any) bool {
 	return ok
 }
 
+// numericText 是可以当作数值计算的文字：十进制写法，可带正负号与指数。
+// big.Rat 还接受 2026/01（当作分数）与 0x10（十六进制），这两种在业务数据中是日期与编码，不能换算成数值。
+var numericText = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]{1,3})?$`)
+
+// periodText 是以年份开头的期间与日期写法，用于判断是否需要补零后再比较先后。
+var periodText = regexp.MustCompile(`^[0-9]{4}(年第?|-?[Ww]|[-/.])[0-9]{1,2}(周|季度|季|月|[-/.月][0-9]{1,2}(日|[T ].*)?)?$`)
+
+// lonelyDigit 匹配前后都不是数字的一位数。
+var lonelyDigit = regexp.MustCompile(`(^|[^0-9])([0-9])([^0-9]|$)`)
+
+// orderText 返回比较先后所用的文字：期间与日期的月、日、周不足两位时补零，使 2026-2 排在 2026-10 之前；其余文字不变。
+func orderText(s string) string {
+	if !periodText.MatchString(s) {
+		return s
+	}
+	// 相邻的两个一位数共用一个分隔符，一次替换只处理其中一个，因此替换两次。
+	for range 2 {
+		s = lonelyDigit.ReplaceAllString(s, "${1}0${2}${3}")
+	}
+	return s
+}
+
+// parseMCPRat 把单元格取值解析为精确数值，不是数值时 ok 为假。文字允许千位分隔符，但须是十进制写法。
 func parseMCPRat(v any) (*big.Rat, bool) {
 	if v == nil {
 		return nil, false
@@ -523,7 +548,7 @@ func parseMCPRat(v any) (*big.Rat, bool) {
 		return new(big.Rat).Set(x), true
 	case string:
 		s := strings.TrimSpace(strings.ReplaceAll(x, ",", ""))
-		if s == "" {
+		if !numericText.MatchString(s) {
 			return nil, false
 		}
 		r, ok := new(big.Rat).SetString(s)
@@ -565,7 +590,11 @@ func compareMCPValues(a, b any) int {
 			return ra.Cmp(rb)
 		}
 	}
-	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+	x, y := fmt.Sprint(a), fmt.Sprint(b)
+	if c := strings.Compare(orderText(x), orderText(y)); c != 0 {
+		return c
+	}
+	return strings.Compare(x, y)
 }
 
 func canonicalKeyString(v any) string {

@@ -864,7 +864,7 @@ func (c *processCompiler) sort(order []orderSpec) error {
 	return nil
 }
 
-// ordering 生成各排序字段的排序项。空值小于任何取值；全为空值的字段不影响次序，略去。
+// ordering 生成各排序字段的排序项。空值小于任何取值，指定 nullsLast 时排在最后；全为空值的字段不影响次序，略去。
 func (c *processCompiler) ordering(order []orderSpec, use string) ([]string, error) {
 	var parts []string
 	for _, o := range order {
@@ -873,7 +873,7 @@ func (c *processCompiler) ordering(order []orderSpec, use string) ([]string, err
 			return nil, err
 		}
 		if sql != "" {
-			parts = append(parts, sql+datafusion.Order{Desc: o.desc, NullsFirst: !o.desc}.Direction())
+			parts = append(parts, sql+datafusion.Order{Desc: o.desc, NullsFirst: !o.desc && !o.nullsLast}.Direction())
 		}
 	}
 	return parts, nil
@@ -886,6 +886,7 @@ func orderSpecs(detail body) []orderSpec {
 	for i, o := range list {
 		out[i].field, _ = o["field"].(string)
 		out[i].desc = o["direction"] == "desc"
+		out[i].nullsLast = o["nulls"] == "last"
 	}
 	return out
 }
@@ -909,7 +910,7 @@ func (c *processCompiler) ordered(cell *processCell, use string) (string, error)
 		n, err := c.number(cell)
 		return n.SQL, err
 	case t.text:
-		return c.text(cell, codeText)
+		return c.text(cell, codeOrder)
 	}
 	return "", nil
 }

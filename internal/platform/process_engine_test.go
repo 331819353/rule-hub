@@ -459,11 +459,11 @@ func TestProcessEngineKeepsCurrentRules(t *testing.T) {
 		return strings.Join(out, " ")
 	}
 	for _, c := range []struct{ steps, field, want string }{
-		// 斜杠年月按分数排序：2026/03 小于 2026/02 小于 2026/01。
-		{`{"op":"filter","conditions":[{"field":"期间","op":"contains","value":"2026"}]},{"op":"sort","orderBy":[{"field":"期间"}]}`, "期间", "2026/03 2026/02 2026/01"},
-		// 分数相等的年月与编码并为一组，取首个写法。
-		{`{"op":"aggregate","groupBy":["期间"],"metrics":[{"op":"count","alias":"n"}]}`, "期间", "2026/01 2026/02 2026/03 2025/05 <nil>"},
-		{`{"op":"aggregate","groupBy":["编码"],"metrics":[{"op":"count","alias":"n"}]}`, "编码", "007 1E3 1/2"},
+		// 斜杠年月是日期写法，不能当作分数，按时间先后排序。
+		{`{"op":"filter","conditions":[{"field":"期间","op":"contains","value":"2026"}]},{"op":"sort","orderBy":[{"field":"期间"}]}`, "期间", "2026/01 2026/02 2026/03"},
+		// 当作分数时相等的年月（2025/05 与 2430/06）与编码（1/2 与 2/4）各自成组；数值相等的编码并为一组，取首个写法。
+		{`{"op":"aggregate","groupBy":["期间"],"metrics":[{"op":"count","alias":"n"}]}`, "期间", "2026/01 2026/02 2026/03 2025/05 2430/06 <nil>"},
+		{`{"op":"aggregate","groupBy":["编码"],"metrics":[{"op":"count","alias":"n"}]}`, "编码", "007 1E3 1/2 2/4"},
 		// 混合列保留空值与空串的先后，先按数值，再按文字，避免循环比较。
 		{`{"op":"sort","orderBy":[{"field":"混合"}]}`, "混合", "<nil> <nil>  9 10 1a"},
 		// 每步按 6 位小数取整，下一步在取整后的数值上继续。

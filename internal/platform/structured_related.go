@@ -281,13 +281,22 @@ func rowState() *analysisState {
 
 // aggregateOperands 生成一组汇总所需的逐行准备步骤与汇总指标。c 的字段名称须与 frame 一致；alias 给出各汇总的列名。
 //
-// 带条件的汇总先逐行标出是否满足条件，再按统计方式计入：合计与计数把不满足的行计为 0，因此没有满足的明细时结果是 0；
-// 平均值、最大值、最小值与去重计数把不满足的行计为空值，不参与计算。
+// 带条件的汇总先逐行标出是否满足条件，再按统计方式计入：合计把不满足的行计为 0，因此没有满足的明细时结果是 0；
+// 其余方式把不满足的行计为空值，不参与计算，计数在没有满足的明细时自然是 0。
 func (c *structuredCompiler) aggregateOperands(list []structuredOperand, frame *structuredFrame, alias func(structuredOperand) string) (pre []mcpProcessStep, metrics []mcpDatasetMetric) {
 	flags := map[string]string{}
 	for _, o := range list {
 		name, column := alias(o), c.byID[o.field]
 		if slices.ContainsFunc(metrics, func(m mcpDatasetMetric) bool { return m.Alias == name }) {
+			continue
+		}
+		// 空文本与条件「为空」的含义一致，按没有数据处理：不计数，也不会成为最小值。
+		filled := mcpDatasetFilter{Field: column.Field, Op: "is_not_null"}
+		if o.where == nil && column.Type == "string" {
+			value := c.step("derive")
+			value.Field = frame.add("计入" + name)
+			value.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{filled}, Match: "all", Value: "{" + column.Field + "}"}}
+			pre, metrics = append(pre, value), append(metrics, mcpDatasetMetric{Alias: name, Op: o.aggregation, Field: value.Field})
 			continue
 		}
 		if o.where == nil {
@@ -314,13 +323,10 @@ func (c *structuredCompiler) aggregateOperands(list []structuredOperand, frame *
 		switch numeric := engine.NumericFieldType(column.Type); {
 		case op == engine.StructuredAggSum:
 			value.Expr = "if({" + flag + "} == 1, {" + column.Field + "}, 0)"
-		case op == engine.StructuredAggCount:
-			op = engine.StructuredAggSum
-			value.Cases, value.Default = []mcpDeriveCase{{When: []mcpDatasetFilter{counted, {Field: column.Field, Op: "is_not_null"}}, Match: "all", Value: 1}}, 0
 		case numeric && op != engine.StructuredAggCountDistinct:
 			value.Expr = "if({" + flag + "} == 1, {" + column.Field + "}, null)"
 		default:
-			value.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{counted}, Match: "all", Value: "{" + column.Field + "}"}}
+			value.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{counted, filled}, Match: "all", Value: "{" + column.Field + "}"}}
 		}
 		pre = append(pre, value)
 		metrics = append(metrics, mcpDatasetMetric{Alias: name, Op: op, Field: value.Field})
@@ -495,24 +501,24 @@ func (c *structuredCompiler) baselines(st *analysisState) []mcpProcessStep {
 	return steps
 }
 
-// baseTerm 把与动态基准比较的条件落成判断，并给出文字，如 超过全部结果平均值的 1.2 倍。
-func (c *structuredCompiler) baseTerm(st *analysisState, t engine.StructuredTerm, target structuredTarget, at string) (mcpDatasetFilter, string, bool) {
+// baseTerm 把与动态基准比较的条件落成判断，返回所需的准备步骤、判断与文字，如 超过全部结果平均值的 1.2 倍。
+func (c *structuredCompiler) baseTerm(st *analysisState, t engine.StructuredTerm, target structuredTarget, at string) ([]mcpProcessStep, mcpDatasetFilter, string, bool) {
 	b := t.Base
 	column, text := "", ""
 	if b.Type == engine.StructuredBaseRef {
 		other, ok := c.target(st, b.Ref, at+"/base/ref")
 		if !ok {
-			return mcpDatasetFilter{}, "", false
+			return nil, mcpDatasetFilter{}, "", false
 		}
 		if other.numeric != target.numeric {
 			c.fail(at+"/base/ref", "%s与%s的类型不同，不能比较", target.text, other.text)
-			return mcpDatasetFilter{}, "", false
+			return nil, mcpDatasetFilter{}, "", false
 		}
 		column, text = other.column, other.text
 	} else {
 		if !target.numeric {
 			c.fail(at+"/base/type", "只有数值才能与%s比较", structuredBaseNames[b.Type])
-			return mcpDatasetFilter{}, "", false
+			return nil, mcpDatasetFilter{}, "", false
 		}
 		partition, label := c.basePartition(st, b)
 		column = st.bases[jsonFingerprint([]any{target.column, b.Type, partition})]
@@ -527,13 +533,20 @@ func (c *structuredCompiler) baseTerm(st *analysisState, t engine.StructuredTerm
 	if b.Factor > 0 && b.Factor != 1 {
 		if !target.numeric {
 			c.fail(at+"/base/factor", "只有数值才能按倍数比较")
-			return mcpDatasetFilter{}, "", false
+			return nil, mcpDatasetFilter{}, "", false
 		}
 		factor := strconv.FormatFloat(b.Factor, 'f', -1, 64)
-		filter = mcpDatasetFilter{Expr: "{" + target.column + "} " + structuredBaseSigns[t.Operator] + " {" + column + "} * " + factor}
 		text += "的 " + factor + " 倍"
+		if t.Operator == engine.StructuredOpEQ || t.Operator == engine.StructuredOpNE {
+			// 是否相等须与不带倍数时一样对待空值（空值不等于任何数值），因此先把基准的倍数写成辅助列再比较。
+			scaled := c.step("derive")
+			scaled.Field, scaled.Expr = st.frame.helper("基准倍数"), "{"+column+"} * "+factor
+			filter.Value = "{" + scaled.Field + "}"
+			return []mcpProcessStep{scaled}, filter, structuredCompareNames[t.Operator] + text, true
+		}
+		filter = mcpDatasetFilter{Expr: "{" + target.column + "} " + structuredBaseSigns[t.Operator] + " {" + column + "} * " + factor}
 	}
-	return filter, structuredCompareNames[t.Operator] + text, true
+	return nil, filter, structuredCompareNames[t.Operator] + text, true
 }
 
 // withinTerm 把相对时间条件落成起止两个判断。起止日期保留为相对写法，每次执行时按当天换算，冻结的链路重放时也是如此。

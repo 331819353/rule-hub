@@ -19,7 +19,8 @@ import (
 // of processed datasets; the caps keep one execution's memory and the
 // returned previews bounded.
 const (
-	mcpProcessMaxSteps          = 20
+	mcpProcessMaxSteps          = 20  // 智能体编写一套步骤时的上限
+	mcpProcessStepLimit         = 200 // 执行一套步骤时的上限：点选式规则由平台映射，多条规则合在一份结果中，步骤多于智能体编写的
 	mcpProcessMaxCases          = 50
 	mcpProcessDefaultLimit      = 50
 	mcpProcessSourceRefsPerRow  = 5
@@ -347,8 +348,8 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 	if len(args.Steps) == 0 {
 		return nil, fmt.Errorf("steps must contain at least one processing step")
 	}
-	if len(args.Steps) > mcpProcessMaxSteps {
-		return nil, fmt.Errorf("steps supports at most %d entries", mcpProcessMaxSteps)
+	if len(args.Steps) > mcpProcessStepLimit {
+		return nil, fmt.Errorf("steps supports at most %d entries", mcpProcessStepLimit)
 	}
 
 	source, sourceName := input.ID, input.Name
@@ -1014,7 +1015,7 @@ func processSort(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		if dir != "" && dir != "asc" && dir != "desc" {
 			return nil, nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
 		}
-		described = append(described, body{"field": field, "direction": cmp.Or(dir, "asc")})
+		described = append(described, orderDetailOf(field, dir, o.Nulls))
 	}
 	return nil, body{"orderBy": described}, nil
 }

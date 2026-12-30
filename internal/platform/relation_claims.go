@@ -238,8 +238,11 @@ func scopeOf(steps []processedStepLog, upstream string, grouped bool) string {
 	return strings.Join(notes, "，")
 }
 
-// selectionNotice 是随数据集合交给撰写者的说明。
-func selectionNotice(note string) string {
+// selectionNotice 是随数据集合交给撰写者的说明。规则已求出占比时指明引用该列，它的分母不是入选对象。
+func selectionNotice(note string, columns []engine.Column) string {
+	if list := configuredShares(columns); len(list) > 0 {
+		return note + "。行合计只代表入选对象。" + configuredShareNotice(list)
+	}
 	return note + "。行合计与占比只代表入选对象，写占比时须说明基数是入选对象，不能写成全部范围。"
 }
 

@@ -562,6 +562,9 @@ func (r StructuredRule) Problems() []Issue {
 				fail(at+"/base/type", "总分只能与固定数值比较")
 				continue
 			}
+			if bracedValue(t.Value) || bracedValue(t.Upper) {
+				fail(at+"/value", "比较值不能整段写在花括号 {} 中，请去掉花括号")
+			}
 			switch {
 			case !slices.Contains(structuredOperators, t.Operator) || c.Trend():
 				fail(at+"/operator", "请选择条件")
@@ -965,6 +968,12 @@ func (r StructuredRule) partProblems(part PlacedPart, labels map[string]bool, fa
 	if part.HitsOnly && len(part.Tags) == 0 {
 		fail("/hitsOnly", "没有分类、标签或风险等级时，不能只列出命中的结果")
 	}
+	// 每个分支的标记值都与「其余」相同时分不出哪些命中，不能只列出命中的结果。
+	if part.HitsOnly && len(part.Tags) > 0 && !slices.ContainsFunc(part.Tags, func(t StructuredTag) bool {
+		return slices.ContainsFunc(t.Cases, func(c StructuredCase) bool { return c.Value != t.Default })
+	}) {
+		fail("/hitsOnly", "各分支的标记值都与「其余」相同，无法区分哪些命中：请改用不同的标记值，或关闭「只列出命中的结果」")
+	}
 	for i, f := range part.Filters {
 		at := fmt.Sprintf("/filters/%d", i)
 		check(at, f.StructuredGroup)
@@ -981,10 +990,15 @@ func (r StructuredRule) partProblems(part PlacedPart, labels map[string]bool, fa
 		if len(t.Cases) == 0 {
 			fail(at+"/cases", "请至少添加一个标记分支")
 		}
+		if problem := labelTextProblem(t.Default); problem != "" {
+			fail(at+"/default", problem)
+		}
 		for j, c := range t.Cases {
 			check(fmt.Sprintf("%s/cases/%d", at, j), c.StructuredGroup)
 			if strings.TrimSpace(c.Value) == "" {
 				fail(fmt.Sprintf("%s/cases/%d/value", at, j), "请填写这个分支的标记值")
+			} else if problem := labelTextProblem(c.Value); problem != "" {
+				fail(fmt.Sprintf("%s/cases/%d/value", at, j), problem)
 			}
 		}
 	}
@@ -993,6 +1007,27 @@ func (r StructuredRule) partProblems(part PlacedPart, labels map[string]bool, fa
 	}
 	// 没有评分的规则不影响排序引用的「最后一条评分规则的总分」。
 	scores[StructuredScoreRef] = own || part.Scoring != nil
+}
+
+// bracedValue 判断比较值（或取值列表中的一项）是否整段写在花括号中。加工步骤用这种写法引用字段与参数，不能作为文字比较。
+func bracedValue(v any) bool {
+	if list, ok := v.([]any); ok {
+		return slices.ContainsFunc(list, bracedValue)
+	}
+	s, _ := v.(string)
+	s = strings.TrimSpace(s)
+	return strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")
+}
+
+// labelTextProblem 检查写入结果的标记文字，没有问题时返回空串。花括号在加工步骤中表示引用字段；null 等词会被误认为空值。
+func labelTextProblem(s string) string {
+	if strings.ContainsAny(s, "{}") {
+		return "标记值不能包含花括号 {}"
+	}
+	if slices.Contains([]string{"null", "nil", "none"}, strings.ToLower(strings.TrimSpace(s))) {
+		return "标记值不能写成 " + strings.TrimSpace(s) + "，请改用业务名称"
+	}
+	return ""
 }
 
 // blankValue 判断比较值是否没有填写。

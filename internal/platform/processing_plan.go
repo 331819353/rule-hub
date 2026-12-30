@@ -1431,7 +1431,7 @@ func (h *ruleConfigMCPHandler) writingContext(payload body) body {
 		}
 		result := body{"id": p.ID, "dataset": p.Source, "rowCount": len(p.Rows), "rows": rows}
 		if p.selection != "" {
-			result["selection"] = selectionNotice(p.selection)
+			result["selection"] = selectionNotice(p.selection, p.Columns)
 		}
 		if overall := overallContext(p.asInput()); overall != nil {
 			result["overall"] = overall["values"]

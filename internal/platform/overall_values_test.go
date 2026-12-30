@@ -128,6 +128,26 @@ func TestSelectedShares(t *testing.T) {
 	}
 }
 
+// TestConfiguredShareOnly 规则已求出占比时，筛选后的结果只提供这一份占比：分母是筛选之前的全部对象，不再给出占入选合计的比例。
+func TestConfiguredShareOnly(t *testing.T) {
+	share := "收入合计" + shareSuffix(false)
+	in := conclusionDatasetInput{ID: "p1", Name: "门店", selection: "只含占比最小的 1 个对象",
+		Columns: []engine.Column{{Field: "门店", Label: "门店", Type: "string"}, {Field: "收入合计", Label: "收入合计", Type: "decimal"}, {Field: share, Label: share, Type: "decimal"}},
+		Rows:    []body{{"门店": "南山店", "收入合计": "53584.8", share: "41.75"}}}
+	given := overallContext(in)
+	if given == nil || given["sharePercent"] != nil || !strings.Contains(given["notice"].(string), share) {
+		t.Fatalf("%+v", given)
+	}
+	if notice := selectionNotice(in.selection, in.Columns); !strings.Contains(notice, share) || strings.Contains(notice, "占比只代表入选对象") {
+		t.Fatal(notice)
+	}
+	// 规则没有求占比时照旧给出占入选合计的比例。
+	in.Columns = in.Columns[:2]
+	if given = overallContext(in); given == nil || given["sharePercent"] == nil {
+		t.Fatalf("%+v", given)
+	}
+}
+
 // TestRankWithinGroups 「在每个区域均为最低」逐组核对：全表名次不同但各组都最低时成立，任一组不符合即不成立。
 func TestRankWithinGroups(t *testing.T) {
 	column := func(name, kind string) engine.Column { return engine.Column{Field: name, Label: name, Type: kind} }

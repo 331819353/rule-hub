@@ -133,44 +133,87 @@ def calendar_op(op, args):
     return dt.date(year, month, 1 if trunc else min(day.day, calendar.monthrange(year, month)[1])).isoformat()
 
 
-def previous_period(text, yearly):
-    """原样保留年月、周、季度、日期的分隔符和补零宽度，非法期间不参加关联。"""
+PERIOD_DAY = re.compile(r"(\d{4})(?:([-/.])(\d{1,2})([-/.])(\d{1,2})|(年)(\d{1,2})(月)(\d{1,2})日|(\d{2})(\d{2}))((?:[T ]\d{2}:\d{2}.*)?)", re.ASCII)
+PERIOD_PART = re.compile(r"(\d{4})(?:(年第?|-?[Ww])(\d{1,2})(周|(?<=[Ww]\d)|(?<=[Ww]\d\d))|(年第?|年?-?[Qq])([1-4])(季度|季|(?<=[Qq]\d))|(-?[Hh])([12]))", re.ASCII)
+PERIOD_MONTH = re.compile(r"(\d{4})(?:([-/.]?)(\d{1,2})|年(\d{1,2})月)", re.ASCII)
+
+
+def period_day(text):
+    """把写到日的期间拆成业务日期与重写函数，不是这种写法时返回 None。带时区的时间按北京时间归到日期，重写时保留原时刻与写法。"""
+    m = PERIOD_DAY.fullmatch(text)
+    if not m:
+        return None
+    year = int(m[1])
+    month, day = next((a, b) for a, b in ((m[3], m[5]), (m[7], m[9]), (m[10], m[11])) if a)
+    wall = local = dt.date(year, int(month), int(day))
+    tail = m[12]
+    if tail:
+        at = dt.datetime.fromisoformat(wall.isoformat() + tail)
+        if at.tzinfo is not None:
+            local = at.astimezone(dt.timezone(dt.timedelta(hours=8))).date()
+
+    def write(target):
+        """把业务日期改为 target，时刻、分隔符与补零宽度不变。"""
+        d = wall + (target - local)
+        mm, dd = f"{d.month:0{len(month)}d}", f"{d.day:0{len(day)}d}"
+        if m[2]:
+            body = m[2] + mm + m[4] + dd
+        else:
+            body = f"年{mm}月{dd}日" if m[6] else mm + dd
+        return f"{d.year:04d}{body}{tail}"
+    return local, write
+
+
+def period_edge(text):
+    """返回日期在月份中的位置：start 为月初，end 为月末，其余为 day；不是日期时为空。"""
     try:
-        if not re.match(r"^[0-9]{4}", text):
-            return None
-        year = int(text[:4])
-        body = text[4:]
-        if not body:
-            return f"{year-1:04d}"
-        day = re.fullmatch(r"([-/])([0-9]{1,2})([-/])([0-9]{1,2})", body)
-        if day:
-            sep, m, sep2, d = day.groups()
-            date = dt.date(year, int(m), int(d))
-            if yearly:
-                last = calendar.monthrange(year - 1, date.month)[1]
-                date = date.replace(year=year-1, day=min(date.day, last))
-            else:
-                date -= dt.timedelta(days=1)
-            return f"{date.year:04d}{sep}{date.month:0{len(m)}d}{sep2}{date.day:0{len(d)}d}"
-        part = re.fullmatch(r"(-?[Ww])([0-9]{1,2})|(-?[Qq])([1-4])", body)
-        if part:
-            week, w, quarter, q = part.groups()
-            prefix, raw = (week, w) if week else (quarter, q)
-            number = int(raw)
+        found = period_day(text)
+    except (ValueError, OverflowError):
+        return None
+    if not found:
+        return None
+    day = found[0]
+    if day.day == 1:
+        return "start"
+    return "end" if day.day == calendar.monthrange(day.year, day.month)[1] else "day"
+
+
+def previous_period(text, yearly, grain="day"):
+    """返回上一期或去年同期，保留原来的分隔符和补零宽度，非法期间返回空，不参加关联。
+
+    grain 为 start 或 end 时，日期代表所在的月份，移动一个月后仍取月初或月末。
+    """
+    try:
+        found = period_day(text)
+        if found:
+            day, write = found
+            if not yearly and grain == "day":
+                return write(day - dt.timedelta(days=1))
+            year, month = divmod(day.year * 12 + day.month - 1 - (12 if yearly else 1), 12)
+            last = calendar.monthrange(year, month + 1)[1]
+            return write(dt.date(year, month + 1, last if grain == "end" else min(day.day, last)))
+        m = PERIOD_PART.fullmatch(text)
+        if m:
+            year = int(m[1])
+            groups = next(g for g in ((m[2], m[3], m[4]), (m[5], m[6], m[7]), (m[8], m[9], "")) if g[0])
+            prefix, raw, suffix = groups
+            number, week = int(raw), bool(m[2])
             if week:
                 dt.date.fromisocalendar(year, number, 1)
             if yearly or number == 1:
                 year -= 1
-                last = dt.date(year, 12, 28).isocalendar().week if week else 4
+                last = dt.date(year, 12, 28).isocalendar().week if week else 4 if m[5] else 2
                 number = min(last, number) if yearly else last
             else:
                 number -= 1
-            return f"{year:04d}{prefix}{number:0{len(raw)}d}"
-        month = re.fullmatch(r"([-/.]?)([0-9]{1,2})|年([0-9]{1,2})月", body)
-        if not month:
+            return f"{year:04d}{prefix}{number:0{len(raw)}d}{suffix}"
+        if re.fullmatch(r"[0-9]{4}年?", text):
+            return f"{int(text[:4])-1:04d}{text[4:]}"
+        m = PERIOD_MONTH.fullmatch(text)
+        if not m:
             return None
-        sep, m, chinese = month.groups()
-        raw = chinese or m
+        year, sep, chinese = int(m[1]), m[2], m[4]
+        raw = chinese or m[3]
         number = int(raw)
         if (sep == "" and len(raw) != 2) or not 1 <= number <= 12:
             return None
@@ -184,6 +227,11 @@ def previous_period(text, yearly):
         return None
 
 
+def padded_period(text):
+    """把一位数的月、日、周补成两位。数据可能写成 2026-9 与 2026-10，由后者推出的上一期须能对上前者。"""
+    return text and re.sub(r"(?<![0-9])([0-9])(?![0-9])", r"0\1", text)
+
+
 def scalar(op, args):
     """封闭的标量函数集合，操作名来自平台编译器，绝不执行输入文本。"""
     if not args or None in args:
@@ -192,7 +240,12 @@ def scalar(op, args):
     if op in ("date_trunc", "date_add", "year", "month", "day", "quarter", "weekday", "datediff", "cast_date"):
         return calendar_op(op, args)
     if op in ("process_y", "process_m"):
-        return previous_period(a, op == "process_y")
+        return padded_period(previous_period(a, op == "process_y", *args[1:]))
+    if op == "process_k":
+        # 只统一期间的写法，其余文字原样保留，避免不同编码变成同一个。
+        return a if previous_period(a, False) is None else padded_period(a)
+    if op == "process_e":
+        return period_edge(a)
     if op == "cast_timestamp":
         if len(a) <= 10:
             return calendar_day(a).isoformat() + "T00:00:00Z"

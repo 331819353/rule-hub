@@ -29,6 +29,7 @@ const (
 	codeKey    = 'k' // canonicalKeyString 的结果，空值为空；只在字段含 1/3 这类循环小数时使用
 	codeLower  = 'l' // 小写后的文字，用于包含、开头与结尾匹配
 	codeTrim   = 'r' // 去掉首尾空白的文字，用于表达式中的文字比较
+	codeOrder  = 'o' // 比较先后所用的文字：同 codeText，期间与日期另补零（见 orderText）
 	codeSecond = 's' // 按平台时区解析的秒数，不是时间时为空
 
 )
@@ -138,6 +139,8 @@ func (c *processColumn) encode(v any, i int, kind byte) (string, bool) {
 	switch kind {
 	case codeText:
 		return fmt.Sprint(v), c.numbers[i] == nil
+	case codeOrder:
+		return orderText(fmt.Sprint(v)), c.numbers[i] == nil
 	case codeWhole:
 		return fmt.Sprint(v), true
 	case codeKey:
@@ -157,7 +160,7 @@ type processNeed struct {
 }
 
 // codeKinds 固定各种写法的次序，使生成的查询与输入结构一致。
-var codeKinds = []byte{codeNumber, codeText, codeWhole, codeKey, codeLower, codeTrim, codeSecond}
+var codeKinds = []byte{codeNumber, codeText, codeWhole, codeKey, codeLower, codeTrim, codeOrder, codeSecond}
 
 // write 以 Arrow IPC 流写出一份输入：行号 i 与用到的各种写法。
 func (t *processTable) write(w io.Writer, at int, needs map[processNeed]bool) (err error) {
