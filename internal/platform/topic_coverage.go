@@ -240,6 +240,9 @@ func (report *topicConclusionReport) coverageNotices() []string {
 		return nil
 	}
 	out := report.recoveryNotices()
+	if len(report.RemovedSections) > 0 {
+		out = append(out, "已删去设计思路没有要求的分节「"+strings.Join(report.RemovedSections, "」「")+"」。")
+	}
 	if len(report.AppendedUnits) > 0 {
 		out = append(out, "综合分析没有写到「"+strings.Join(report.AppendedUnits, "」「")+"」，已在主题结论末尾附上单元结论。")
 	}

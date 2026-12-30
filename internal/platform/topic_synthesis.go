@@ -278,7 +278,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, handler.deliveryError(err)
 	}
 	if handler.reviewing {
 		recovered := report != nil && report.Recovered
@@ -287,6 +287,10 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		}
 	}
 	// 复核可能删去句子，因此在最后核对单元是否都已写到。
+	// 复核后仍有未通过的核对项时，原本会改用各单元结论；分支只写在文字里时不能这样代替。
+	if handler.reviewing && undeclaredBranch(topicDesign) && (report == nil || len(unverifiedReasons(report)) > 0) {
+		return nil, handler.deliveryError(invalidPiOutput())
+	}
 	if report != nil {
 		report.restoreListings(ctx, handler.plan, topicDesign, units)
 		report.restoreOmittedUnits(ctx, topicDesign, units)

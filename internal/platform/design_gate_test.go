@@ -1,7 +1,9 @@
 package platform
 
 import (
+	"context"
 	"encoding/json"
+	"rulehub/internal/engine"
 	"slices"
 	"strings"
 	"testing"
@@ -135,4 +137,107 @@ func TestNarrativeSections(t *testing.T) {
 		t.Fatal(got)
 	}
 	(*outputPlan)(nil).fillBasis(open.Sections)
+}
+
+// noHeadingDesign 是只按对象行输出、禁止任何标题的设计思路，结构取自线上的经营分析主题。
+const noHeadingDesign = "只输出命中分支。正文禁止输出任何标题。\n首行为主结论，独立一行。\n其后为对象行列表，每个对象一条。"
+
+// TestHeadingBan 确认只有针对全部标题的禁令才生效，点名某个标题或标题前缀的写法不算；声明了标题时以声明为准。
+func TestHeadingBan(t *testing.T) {
+	for design, want := range map[string]bool{
+		noHeadingDesign:                  true,
+		"正文无标题行，逐条输出":                    true,
+		"不得输出任何标题行、章节标题":                 true,
+		"正文禁止輸出任何標題":                     true,
+		"禁止\"第一层\"分层标题":                  false,
+		"不带任何标题前缀，直接写短评":                 false,
+		"只输出经营概况":                        false,
+		"## 展示标题\n- 总体判断\n\n除此之外不要写任何标题": false,
+	} {
+		if got := designRuleOf(design).NoHeadings; got != want {
+			t.Errorf("%q: got %v", design, got)
+		}
+	}
+	if !strings.Contains(designRuleOf(noHeadingDesign).instruction(), "heading 一律留空") {
+		t.Error("the ban must reach the writer")
+	}
+}
+
+// TestDropStraySections 用线上出现过的板块形态核对整理结果：对象行与没有标题的板块保留，自拟分节删去并留下记录；
+// 全是自拟分节时不改动内容并返回假；没有禁止标题的设计思路不受影响。
+func TestDropStraySections(t *testing.T) {
+	report := func(headings ...string) *topicConclusionReport {
+		r := &topicConclusionReport{Title: "制冷产业"}
+		for i, h := range headings {
+			r.Sections = append(r.Sections, topicConclusionBlock{Heading: h, Layout: "bullets", Items: []string{"第" + h}})
+			r.setStyledText("/sections/"+string(rune('0'+i))+"/items/0", []conclusionPart{{Text: "第" + h, Tone: "info"}})
+		}
+		return r
+	}
+	mixed := report("利润质量：毛利率下降", "", "制冷产业对象行结论", "趋势判断")
+	if !mixed.dropStraySections(noHeadingDesign) || len(mixed.Sections) != 2 || mixed.Sections[1].Heading != "制冷产业对象行结论" ||
+		mixed.StyledText["/sections/1/items/0"][0].Text != "第制冷产业对象行结论" || !slices.Equal(mixed.RemovedSections, []string{"利润质量：毛利率下降", "趋势判断"}) {
+		t.Fatalf("%+v", mixed)
+	}
+	if applyDesignRule(mixed, noHeadingDesign, designGateMaxRejects, false) != "" || mixed.Sections[1].Heading != "" {
+		t.Fatal("no heading may be delivered:", mixed.Sections)
+	}
+	if notices := mixed.coverageNotices(); len(notices) != 1 || !strings.Contains(notices[0], "趋势判断") {
+		t.Fatal(notices)
+	}
+	cited := report("总评", "趋势判断")
+	cited.Sections[0].DesignBasis = "首行为主结论"
+	if !cited.dropStraySections(noHeadingDesign) || len(cited.Sections) != 1 || cited.Sections[0].Heading != "总评" {
+		t.Fatalf("%+v", cited.Sections)
+	}
+	if all := report("智家整体", "趋势判断"); all.dropStraySections(noHeadingDesign) || len(all.Sections) != 2 {
+		t.Fatal("a conclusion made only of invented sections must be refused")
+	}
+	if open := report("概况", "明细"); !open.dropStraySections("用一段话概括代次分布") || len(open.Sections) != 2 {
+		t.Fatal("designs without a heading ban keep their sections")
+	}
+}
+
+// TestStrayTopicRefused 确认主题提交全是自拟分节时，退回次数用完、最后一次提交与中断恢复都不交付，
+// 综合改为返回明确的错误，不会用各单元结论代替；改正后仍可正常交付。
+func TestStrayTopicRefused(t *testing.T) {
+	submit := func(h *analysisTopicMCPHandler, heading string, final bool) mcpToolResult {
+		raw, _ := json.Marshal(body{"title": "结论", "references": []string{}, "platformFinalSubmission": final, "sections": []body{
+			{"heading": heading, "layout": "paragraphs", "items": []string{"华东未达标"}}}})
+		return h.call(t.Context(), "submit_topic_conclusion", raw)
+	}
+	units := topicMaterialUnits()[:1]
+	open := func() *analysisTopicMCPHandler {
+		h := newAnalysisTopicMCPHandler(nil, "经营", noHeadingDesign, units, nil)
+		h.data, h.owners = newTopicMaterials("经营", noHeadingDesign, units)
+		h.reviewing = true
+		return h
+	}
+	h := open()
+	for i := range designGateMaxRejects + 2 {
+		if res := submit(h, "趋势判断", i > designGateMaxRejects); !res.IsError {
+			t.Fatal("accepted at attempt", i)
+		}
+	}
+	if h.recoverDraft(t.Context()) != nil {
+		t.Fatal("recovery must not deliver invented sections")
+	}
+	err := h.deliveryError(invalidPiOutput())
+	if !designUnmet(err) {
+		t.Fatal(err)
+	}
+	topic := topicConfig{Name: "经营", Compiled: &engine.CompiledTopicPlan{Format: topicPlanDeep, Sections: []string{units[0].SectionCode}}}
+	if report, got := (&Server{}).composeDeep(t.Context(), topic, units, func(context.Context, []topicUnitConclusion) (*topicConclusionReport, error) { return nil, err }); report != nil || !designUnmet(got) {
+		t.Fatal(report, got)
+	}
+	if res := submit(h, "", false); res.IsError || h.acceptedReport() == nil {
+		t.Fatal(res.StructuredContent)
+	}
+	// 其他失败仍可改用各单元结论；分支只写在文字里时不能。
+	if h = open(); designUnmet(h.deliveryError(invalidPiOutput())) {
+		t.Fatal("ordinary failures keep the fallback")
+	}
+	if h.topicDesign += "\n\n" + branchTextMark + "本次入参：产业 = A。"; !designUnmet(h.deliveryError(invalidPiOutput())) {
+		t.Fatal("units of other branches must not be delivered")
+	}
 }

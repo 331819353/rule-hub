@@ -13,6 +13,7 @@ import (
 // 只有方向、没有写明内容或格式的设计思路，以及留空时的默认思路，仍由智能体组织章节。
 
 // designGateMaxRejects 是因章节与设计思路不符而退回的最多次数；之后按作者声明的标题整理后交付。
+// 主题的设计思路禁止标题时另删去自拟的分节，全部都是自拟分节则不交付，见 dropStraySections。
 const designGateMaxRejects = 2
 
 var (
@@ -24,6 +25,10 @@ var (
 	// formatWords 表示作者写明了篇幅、版式或先后顺序。
 	formatWords = regexp.MustCompile(`[一二两兩三四五\d]\s*(?:段|句|张|張|个表|個表)|表格|列表|先[^。；;\n]{1,60}(?:再|然后|然後|最后|最後)`)
 )
+
+// headingBan 匹配「禁止输出任何标题」「正文无标题行」这类对全部标题的禁令。只点名某个标题（如「禁止分层标题」）
+// 或只限制标题前缀的写法不算。
+var headingBan = regexp.MustCompile(`(?:禁止|不得|不要|不能|不)(?:再|自行)?(?:输出|出现|使用|添加|增加|写|加|带)?(?:任何|一切|所有|各级)(?:小|章节|板块|分节)?标题(?:[^前]|$)|(?:正文|全文|结论)(?:中)?(?:均)?(?:无|没有|不要|不写|不带|不加|不设)(?:小|章节|板块)?标题(?:[^前]|$)`)
 
 var (
 	// narrativeWords 是要求用文字回答的用语。「比较」「对比」常以表格呈现，不在此列。
@@ -83,17 +88,27 @@ type designRule struct {
 	Cited bool
 	// Branch 为真时主题按入参分支：Titles 是各分支板块的全集，只要求输出命中分支的部分。
 	Branch bool
+	// NoHeadings 为真时设计思路禁止任何标题，交付时清空全部板块标题。作者另外声明了标题时以声明为准。
+	NoHeadings bool
 }
 
 // designRuleOf 解析设计思路的章节约束；零值表示不限制。
 func designRuleOf(design string) designRule {
+	rule := sectionRuleOf(design)
+	text, _ := splitBranchDesign(design)
+	rule.NoHeadings = len(rule.Titles) == 0 && headingBan.MatchString(simplify(text))
+	return rule
+}
+
+// sectionRuleOf 解析标题、数量与内容三类约束，标题禁令由 designRuleOf 另行判断。
+func sectionRuleOf(design string) designRule {
 	design, note := splitBranchDesign(design)
 	if strings.TrimSpace(design) == "" {
 		return designRule{}
 	}
 	if note != "" {
 		// 板块数针对的是完整报告或某个分支，命中的分支不同时不适用。
-		rule := designRuleOf(design)
+		rule := sectionRuleOf(design)
 		if rule.Count > 0 {
 			return designRule{Branch: true}
 		}
@@ -129,8 +144,17 @@ func declaresTitles(design string) bool {
 	return false
 }
 
-// instruction 是随上下文交给智能体的章节要求。
+// instruction 是随上下文交给智能体的章节要求，禁止标题时一并说明不能按单元分节。
 func (r designRule) instruction() string {
+	text := r.sectionInstruction()
+	if r.NoHeadings {
+		text += "设计思路禁止输出任何标题：所有板块的 heading 一律留空，也不要按分析单元或分析主题自拟分节，需要的内容并入设计思路要求的对象行或段落。"
+	}
+	return text
+}
+
+// sectionInstruction 说明标题、数量或内容方面的限制，没有限制时为空。
+func (r designRule) sectionInstruction() string {
 	basis := "提交时在每个 section 的 designBasis 填写"
 	switch {
 	case len(r.Titles) > 0 && r.Branch:
@@ -207,16 +231,70 @@ func (r designRule) problems(design string, sections []topicConclusionBlock) []s
 			out = append(out, fmt.Sprintf("设计思路限定 %d 个板块，本次提交了 %d 个", r.Count, len(sections)))
 		}
 	case r.Cited:
-		text := designKey(design)
-		taken := make([]bool, len(text))
-		for i, section := range sections {
-			if !claimExcerpt(text, designKey(section.DesignBasis), taken) {
+		for i, ok := range citedSections(design, sections) {
+			if section := sections[i]; !ok {
 				out = append(out, sectionName(section.Heading, i)+"没有对应的设计思路要求：请在 designBasis 逐字摘录要求它的原文（不能与其他板块相同），找不到则删除这个板块或并入所属板块")
 			}
 		}
 	}
 	return out
 }
+
+// citedSections 逐个判断板块的 designBasis 能否在设计思路中找到各自对应的原文。
+func citedSections(design string, sections []topicConclusionBlock) []bool {
+	text := designKey(design)
+	taken := make([]bool, len(text))
+	out := make([]bool, len(sections))
+	for i, section := range sections {
+		out[i] = claimExcerpt(text, designKey(section.DesignBasis), taken)
+	}
+	return out
+}
+
+// straySections 找出自拟的分节：设计思路禁止标题并写明了内容，而板块带有标题、又找不到对应的原文。
+// 没有标题的板块，以及「制冷产业对象行结论」这类对象行只是依据摘录不准，内容仍是设计思路要求的，不算自拟。
+// 返回与 sections 等长的标记；拆开的各部分与所属板块一致。
+func (r designRule) straySections(design string, sections []topicConclusionBlock) []bool {
+	out := make([]bool, len(sections))
+	if !r.NoHeadings || !r.Cited {
+		return out
+	}
+	design, _ = splitBranchDesign(design)
+	whole, owner := wholeSections(sections)
+	cited := citedSections(design, whole)
+	for i, at := range owner {
+		heading := simplify(designKey(whole[at].Heading))
+		out[i] = !cited[at] && heading != "" && !strings.Contains(heading, "对象行") && !isLayoutHeading(whole[at].Heading)
+	}
+	return out
+}
+
+// dropStraySections 在退回次数用完后删去自拟的分节，并记下删去的标题供预览提示。
+// 全部板块都是自拟分节时不改动内容并返回假：这样的结论与设计思路不符，不能交付。
+func (report *topicConclusionReport) dropStraySections(design string) bool {
+	stray := designRuleOf(design).straySections(design, report.Sections)
+	if !slices.Contains(stray, true) {
+		return true
+	}
+	if !slices.Contains(stray, false) {
+		return false
+	}
+	position := make([]int, len(stray))
+	for i, drop := range stray {
+		position[i] = i
+		if drop {
+			position[i] = -1
+			if !continues(report.Sections, i) {
+				report.RemovedSections = append(report.RemovedSections, strings.TrimSpace(stripConclusionInlineHTML(report.Sections[i].Heading)))
+			}
+		}
+	}
+	report.arrangeSections(position)
+	return true
+}
+
+// strayFeedback 说明整份结论都是自拟分节、不能交付的原因与改法。
+const strayFeedback = "结论全部是自拟的分节，与设计思路不符，不能交付。设计思路禁止输出标题：请删除这些分节，只按设计思路规定的顺序写出命中分支要求的对象行或段落，heading 一律留空，并在 designBasis 逐字摘录要求它的原文，然后重新提交完整结论。"
 
 // claimExcerpt 在 text 中找到一处未被其他章节引用的摘录并占用；摘录过短或找不到时返回假。
 func claimExcerpt(text, excerpt string, taken []bool) bool {
@@ -278,7 +356,7 @@ func applyDesignRule(report *topicConclusionReport, design string, rejections in
 			if section.Heading == "" && matched[i] >= 0 && !continues(report.Sections, i) {
 				section.Heading = rule.Titles[matched[i]]
 			}
-		} else if isLayoutHeading(section.Heading) {
+		} else if rule.NoHeadings || isLayoutHeading(section.Heading) {
 			section.Heading = ""
 			delete(report.StyledText, fmt.Sprintf("/sections/%d/heading", i))
 		}

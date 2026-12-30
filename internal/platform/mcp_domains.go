@@ -1981,6 +1981,8 @@ type analysisTopicMCPHandler struct {
 	money     *moneyFigures
 	// designRejections 是因章节与设计思路不符而退回的次数。
 	designRejections int
+	// designUnmet 表示退回次数用完后，提交内容仍全是自拟分节，见 dropStraySections 与 deliveryError。
+	designUnmet bool
 	// coverageRejections 是因漏写单元或内容超出上限而退回的次数，见 topic_coverage.go。
 	coverageRejections int
 	// reviewing 为真时，提交后另有复核环节；pending 是留给修正智能体的数字、单位与趋势问题。
@@ -2270,7 +2272,13 @@ func (h *analysisTopicMCPHandler) submitFullTopic(rawArgs json.RawMessage) mcpTo
 	_ = json.Unmarshal(rawArgs, &extra)
 	h.mu.Lock()
 	h.plan.fillBasis(report.Sections)
-	feedback := applyDesignRule(report, h.topicDesign, h.designRejections, extra.Final)
+	feedback := ""
+	// 退回次数用完后删去自拟的分节；没有剩下任何设计思路要求的内容时，最后一次提交也不接受。
+	if (extra.Final || h.designRejections >= designGateMaxRejects) && !report.dropStraySections(h.topicDesign) {
+		h.designUnmet, feedback = true, strayFeedback
+	} else {
+		feedback = applyDesignRule(report, h.topicDesign, h.designRejections, extra.Final)
+	}
 	if feedback != "" {
 		h.designRejections++
 	}

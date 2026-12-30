@@ -101,6 +101,8 @@ type topicConclusionReport struct {
 	// 仅供预览提示，不随对外接口返回，见 topic_coverage.go。
 	AppendedUnits []string `json:"appendedUnits,omitempty"`
 	OmittedUnits  []string `json:"omittedUnits,omitempty"`
+	// RemovedSections 是因设计思路没有要求而删去的自拟分节标题，见 dropStraySections。
+	RemovedSections []string `json:"removedSections,omitempty"`
 	// MissingLines 是设计思路固定骨架中没有写出的行及原因，仅供预览提示，不随对外接口返回，见 design_skeleton.go。
 	MissingLines []missingLine `json:"missingLines,omitempty"`
 	// 以下说明主题综合的恢复情况，仅供预览提示，不随对外接口返回，见 topic_recovery.go。

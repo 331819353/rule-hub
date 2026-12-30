@@ -278,6 +278,11 @@ func (s *Server) composeDeep(ctx context.Context, topic topicConfig, units []top
 	if report != nil {
 		reasons = unverifiedReasons(report)
 	}
+	// 各单元结论拼在一起同样违背设计思路时，如实报错，不用它代替。
+	if designUnmet(err) {
+		slog.WarnContext(ctx, "topic conclusion withheld", "topic", topic.Name, "error", err)
+		return nil, err
+	}
 	if err != nil || report == nil || len(reasons) > 0 {
 		slog.WarnContext(ctx, "topic analysis assembled from unit conclusions", "topic", topic.Name, "unverified", strings.Join(reasons, "；"), "error", err)
 		noteDegraded(ctx, "主题综合分析未完成，已由各单元结论组成主题结论。", reasons, err)

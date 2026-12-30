@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -422,6 +423,29 @@ func (t *reportTrimmer) compact() {
 			report.setStyledText(to, parts)
 		}
 	}
+}
+
+// designUnmetCode 表示没有得到符合设计思路的结论，且不能用各单元结论代替。
+const designUnmetCode = "TOPIC_DESIGN_UNMET"
+
+// deliveryError 决定综合失败时能否改用各单元结论。提交内容全是自拟分节，或分支只写在设计思路的文字里
+// （拼接会带出其他分支的单元）时，返回明确的错误；其余情况，以及没有加工材料的历史主题，
+// 原样返回 cause，由调用方按原有方式处理。
+func (h *analysisTopicMCPHandler) deliveryError(cause error) error {
+	h.mu.Lock()
+	unmet := h.designUnmet
+	h.mu.Unlock()
+	if !h.reviewing || !unmet && !undeclaredBranch(h.topicDesign) {
+		return cause
+	}
+	slog.Warn("topic conclusion does not meet the design", "topic", h.title, "straySections", unmet, "cause", cause)
+	return issue(502, designUnmetCode, "本次没有得到符合设计思路的主题结论，请重新生成。如持续出现，请在「单元配置」中为各分支的单元设置执行条件，或检查设计思路。", "")
+}
+
+// designUnmet 判断错误是否为没有得到符合设计思路的结论。
+func designUnmet(err error) bool {
+	var p *problem
+	return errors.As(err, &p) && p.Code == designUnmetCode
 }
 
 // assembledTopic 在没有任何可用的综合内容时，把各单元已核对的结论组成主题结论。
