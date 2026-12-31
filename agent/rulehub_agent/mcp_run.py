@@ -722,7 +722,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         elif run.query_check():
             run.log(f"已进行 {run.turns} 轮仍未提交，提示一次查齐后撰写。", "executing")
             steer = (f"已进行 {run.turns} 轮，还没有提交。请先对照设计思路列出结论仍缺少的数字：已经够用时现在就撰写并调用 {run.submit_tool} 提交；"
-                     "确有缺少时，在这一轮同时发出全部查询，几十行的结果一次查整表，不要按对象逐个查，也不要重复核对已取得的内容，下一轮就提交。")
+                     "确有缺少时，在这一轮同时发出全部查询，几十行的结果一次查整表，计算集中成一次 compute，不要按对象逐个查或逐个算，也不要重复核对已取得的内容，下一轮就提交。")
         # 时限先于轮次用完时，此前的查询与分析会全部作废，因此时间不多也要提示提交。
         if not run.patient and not steer and not run.submissions and run.short_of_time() and "time" not in run.wrap_up_sent:
             run.wrap_up_sent.add("time")
@@ -1227,7 +1227,7 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
              else "作者对结论的设计：说明要回答什么、按什么思路展开、写哪些内容、怎样排版。数据加工已按 polishedRules 完成，results 的 usedBy 写明每份结果要回答的问题，本会话只撰写、不加工。")
     return (f"{instructions}\n\n运行约束：\n"
             f"- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 {submit} 提交，提交即交付。\n"
-            "- 查询前先对照设计思路列出结论要写的数字，同一轮一次发出全部查询；几十行以内的结果一次查整表，不要按对象逐个查，也不要重复核对已取得的内容。"
+            "- 查询前先对照设计思路列出结论要写的数字，同一轮一次发出全部查询；几十行以内的结果一次查整表，计算同样集中提交，不要按对象逐个查或逐个算，也不要重复核对已取得的内容。"
             f"依据够用就立即撰写提交，不要为求完整继续探查。提交类工具 {submit} 每轮仅调用一次。\n"
             f"- 若 {submit} 返回错误，平台已保留上次提交：只用 edits 提交要改的部分（sections 与 references 填空数组），不要重写整份结论，也不要仅用纯文本结束。\n"
             "- 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。\n"
