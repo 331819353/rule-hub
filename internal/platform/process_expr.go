@@ -866,8 +866,23 @@ func (c *processCompiler) round(n mcpExprCall) (out processValue, err error) {
 			return out, err
 		}
 	}
-	out.num, err = number.Round(int(places))
+	out.num, err = roundNumber(number, int(places))
 	return out, err
+}
+
+// roundNumber 按「远离零的四舍五入」保留 places 位（0 至 10）小数，结果与有理数计算一致。
+//
+// 优先使用引擎内的定点算术。该写法要把分子、分母放大后再相除，中间位数按类型上界推算，多位小数相除再求增长率时，
+// 取值本身不大也会超过 76 位，整次加工因此报「取整需要超过 76 位」。此时改用动态位数取整已在使用的精确分数函数，
+// 它只读取实际的分子与分母，不受中间位数限制。结果的整数位取推算上界与类型余量中较小者，实际取值放不下时转换会报错，不会截断。
+func roundNumber(n datafusion.Number, places int) (datafusion.Number, error) {
+	out, err := n.Round(places)
+	if err == nil {
+		return out, nil
+	}
+	d := datafusion.Digits{I: min(n.N.I+n.D.S+1, datafusion.MaxDigits-places), S: places}
+	sql := "rh_scalar('process_round',make_array(" + processRatio(n) + ",'" + strconv.Itoa(places) + "'))"
+	return datafusion.Number{SQL: datafusion.Cast(sql, d), N: d}, nil
 }
 
 // choose 取首个条件成立的分支。strict 为真时没有条件成立即为空，否则最后一个分支为默认。

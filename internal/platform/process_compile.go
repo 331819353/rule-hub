@@ -829,7 +829,7 @@ func (c *processCompiler) settleAll(list []datafusion.Number) ([]*processCell, e
 	exprs = nil
 	cells := make([]*processCell, len(list))
 	for i, n := range list {
-		n, err := n.Round(6)
+		n, err := roundNumber(n, 6)
 		if err != nil {
 			return nil, err
 		}
