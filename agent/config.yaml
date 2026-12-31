@@ -47,7 +47,10 @@ models:
     request_timeout: 120.0
     # 重试统一由 DeerFlow 的错误处理负责（见 llm_call），SDK 不再叠加重试。
     max_retries: 0
-    max_tokens: 32768
+    # 单次回复的上限。模型偶尔在工具参数中停不下来，会一直写到上限：32768 约需 73 秒，期间网关不返回任何增量，
+    # 主题综合的 60 秒静默上限会先把它当作没有响应而中止。正常运行十余轮合计的输出 99% 在 2.5 万以内，单次用不到 20000；取 20000 约 45 秒写满，可在静默上限之前收尾，
+    # 由运行循环提示精简后继续（见 mcp_run.py 的 aafter_model）。
+    max_tokens: 20000
     context_window: 131072
     temperature: 0
     stream_usage: true

@@ -53,6 +53,11 @@ MAX_TURNS = 24
 REPAIR_TURNS_PER_REJECTION = 6
 MAX_REPAIR_TURNS = 18
 WRAP_UP_TURNS = 4
+# 撰写结论的运行常在已有足够依据后继续逐个对象查询，直到收尾提示才提交：线上近三成单元运行、八成以上主题运行如此，
+# 个别运行连收尾提示也不理会，用满轮次而没有提交。因此提前提醒一次查齐，并在最后几轮收回查询工具。
+WRITING_SKILLS = {"rule-configuration", "analysis-topic"}
+QUERY_CHECK_TURNS = (8, 14)  # 仍未动笔时提醒收敛的轮次
+CLOSED_TURNS = 3  # 最后几轮不再提供读取与查询工具；最后一轮只能提交
 MAX_SUBMISSIONS = 5
 # ---- 编排预览按进展停止：轮次只防失控，正常任务由「没有新结果」与剩余时间决定何时收尾 ----
 RUNAWAY_TURNS = 100
@@ -75,6 +80,9 @@ TOPIC_SILENCE_SECONDS = 60.0
 BACKGROUND_SKILLS = {"analysis-topic", "processing-plan"}  # 没有连接逐字接收、模型静默时可以重发的技能
 REVIEW_SKILLS = {"claim-check", "conclusion-revision", "output-plan"}
 MAX_TIMEOUT_RESENDS = 2
+# 模型长时间没有写完一轮时，重发附带的说明。温度为 0，原样重发往往再次写出同样停不下来的内容，必须让请求有所不同。
+RESEND_HINT = ("上一次回复长时间没有写完，已中止，其中的工具调用都没有执行。通常是一次写得过长或反复写了相同的条目。"
+               "请换一种写法：只写结论需要的内容，不要逐行列举整张表，也不要重复条目；内容较多时分几次调用，每次只完成一部分。")
 # 需要判断口径、规划步骤或查找错因的技能，只在规划与纠错的轮次思考；其余轮次照已定的做法执行，不思考。
 # 未列入的技能输入明确、时限很短（用语核对、输出规划、结论修正），始终不思考；对外接口有连接在等待，同样不思考。
 THINKING_SKILLS = {"rule-configuration", "processing-plan", "analysis-topic", "chain-recompute", "recompute", "arbitration",
@@ -87,7 +95,7 @@ MAX_OVERFLOW_RETRIES = 2
 OVERFLOW_SHRINK_RATIO = 0.6
 ACTIVITY_BYTES = 1800
 CONTEXT_WINDOW = 131_072
-MAX_OUTPUT_TOKENS = 32_768
+MAX_OUTPUT_TOKENS = 32_768  # 上下文预算中为回复预留的空间；单次回复的实际上限更低，见 config.yaml 的 max_tokens
 KEEP_RECENT_RESULTS = 3
 # 每一轮都会重发全部对话，轮次多时累计输入远大于窗口。对话超过预算的 SOFT_CONTEXT_SHARE 就开始省略较早的工具结果，
 # 一次省到 SOFT_TRIM_SHARE，之后若干轮前缀不变，可以命中模型的前缀缓存。任务上下文与最近几条结果不在此时省略。
@@ -482,6 +490,7 @@ class RunState:
         self.rejected = 0
         self.tool_errors = 0
         self.last_rejection = ""  # 最近一次退回的原因，运行失败时写入日志便于定位
+        self.last_feedback, self.same_rejections = "", 0  # 最近一次退回的完整原因，及它连续出现的次数
         self.trace: list[str] = []  # 工具调用轨迹：名称，出错时附原因摘要；只写入运行日志，用于定位多余的往返
         self.text_only_turns = 0
         self.context_loaded = False
@@ -518,8 +527,10 @@ class RunState:
                         else TOPIC_SILENCE_SECONDS if req.skill in BACKGROUND_SKILLS else 0.0)
         self.progress_turn = 0  # 最近一次得到新结果的轮次
         self.seen_results: set[int] = set()  # 已得到过的结果，用于识别换了参数但没有新信息的调用
+        self.drafted = False  # 是否已开始分板块保存结论
         self.wrap_up_sent: set[str] = set()  # 已提示过的收尾原因，每种只提示一次
         self.last_output = self.started  # 模型最近一次输出内容的时刻
+        self.writing = ""  # 本次请求中模型已开始写的内容：工具名称或「说明文字」，空值表示还没有任何输出
         # cached 为网关前缀缓存命中的输入，reasoning 为输出中的隐藏思考；网关不提供明细时为 0。
         self.tokens = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
         self.written: dict[str, int] = {}  # 各工具参数累计写出的字数，用于看清输出花在哪一步
@@ -559,6 +570,18 @@ class RunState:
         if self.patient:
             return RUNAWAY_TURNS
         return MAX_TURNS + min(self.rejected * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS)
+
+    def query_check(self) -> bool:
+        """撰写结论的运行查询多轮仍未动笔，本轮应提醒收敛。编排预览按进展停止，不在此列。"""
+        return (not self.patient and self.req.skill in WRITING_SKILLS and not self.submissions and not self.drafted
+                and self.turns in QUERY_CHECK_TURNS)
+
+    def withheld(self, name: str) -> bool:
+        """最后几轮仍未提交时，该工具是否已停用：先停用读取与查询，最后一轮只留提交。被退回后可再查询，用于补齐依据。"""
+        left = self.turn_limit() - self.turns  # 本轮之后还剩几轮
+        if self.patient or self.req.skill not in WRITING_SKILLS or self.submissions or left >= CLOSED_TURNS or name == self.submit_tool:
+            return False
+        return left <= 0 or name.startswith(("get_", "query_"))
 
     def plan_thinking(self) -> bool:
         """决定本轮是否思考：首轮规划，以及需要查找错因的轮次。
@@ -696,6 +719,10 @@ class RuleHubRunMiddleware(AgentMiddleware):
         elif run.req.skill != "recompute" and run.submissions == 0 and run.turns == limit - WRAP_UP_TURNS:
             run.log(f"剩余 {WRAP_UP_TURNS} 轮仍未提交，提示用已有结果提交。", "executing")
             steer = f"只剩 {WRAP_UP_TURNS} 轮且尚未提交：{self._finish_hint()}"
+        elif run.query_check():
+            run.log(f"已进行 {run.turns} 轮仍未提交，提示一次查齐后撰写。", "executing")
+            steer = (f"已进行 {run.turns} 轮，还没有提交。请先对照设计思路列出结论仍缺少的数字：已经够用时现在就撰写并调用 {run.submit_tool} 提交；"
+                     "确有缺少时，在这一轮同时发出全部查询，几十行的结果一次查整表，不要按对象逐个查，也不要重复核对已取得的内容，下一轮就提交。")
         # 时限先于轮次用完时，此前的查询与分析会全部作废，因此时间不多也要提示提交。
         if not run.patient and not steer and not run.submissions and run.short_of_time() and "time" not in run.wrap_up_sent:
             run.wrap_up_sent.add("time")
@@ -738,17 +765,23 @@ class RuleHubRunMiddleware(AgentMiddleware):
         return f"请停止继续查询，立即依据已取得的内容调用 {submit} 提交；没有取得依据的内容不要写。"
 
     async def _call_model(self, handler, request):
-        """请求一次模型。编排预览与结论复核另外监视输出：网关只发保活、始终没有内容时，连接层的读取超时不会触发。"""
+        """请求一次模型。编排预览、主题综合与结论复核另外监视输出，静默过久时中止。
+
+        静默不等于网关没有响应：网关把工具参数攒到写完才一次返回，模型在参数中停不下来时同样看不到增量，
+        因此超时信息注明已开始写的内容，便于区分两种情形。
+        """
         run = self.run
         if not run.silence:
             return await handler(request)
         run.last_output = time.monotonic()
+        run.writing = ""
         task = asyncio.ensure_future(handler(request))
         try:
             while True:
                 wait = run.last_output + run.silence - time.monotonic()
                 if wait <= 0:
-                    raise TimeoutError("model produced no output")
+                    raise TimeoutError(f"model output stalled for {run.silence:.0f}s while writing {run.writing}" if run.writing
+                                       else f"model produced no output for {run.silence:.0f}s")
                 done, _ = await asyncio.wait({task}, timeout=wait)
                 if done:
                     return task.result()
@@ -837,6 +870,9 @@ class RuleHubRunMiddleware(AgentMiddleware):
         # 每次请求单独指定，切换到备用模型时同样有效；思考时超时的重发改为不思考，免得再次耗尽时间。
         if isinstance(request.model, RuleHubChatOpenAI):
             request = request.override(model=request.model.with_thinking(run.thinking and not run.timeouts))
+        # 收尾阶段不再声明已停用的工具，模型只能撰写与提交。
+        if any(run.withheld(name) for name in run.labels):
+            request = request.override(tools=[t for t in request.tools if not run.withheld(t.name)])
         pinned = {run.context_tool, *CONTEXT_READ_TOOLS}
         kept = {run.submit_tool}
         messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args, run.dropped)
@@ -845,7 +881,9 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.pruned = pruned
         while True:
             try:
-                return await self._call_model(handler, request.override(messages=messages))
+                # 说明只加在这次请求中，不写入对话，后续轮次不受影响。
+                sending = messages + [HumanMessage(RESEND_HINT)] if run.timeouts else messages
+                return await self._call_model(handler, request.override(messages=sending))
             except Exception as exc:
                 # 失败前已流出的半截内容作废，由重发的完整回复取代。
                 run.reset_stream()
@@ -905,7 +943,11 @@ class RuleHubRunMiddleware(AgentMiddleware):
             blocked = self._gate_submit(request.state, call_id)
             if blocked:
                 return reply(blocked, True)
+        elif run.withheld(name):
+            # 声明中已去掉的工具仍可能被照着前文调用，同样不执行。
+            return reply(f"剩余轮次只够撰写，已停止{label}。请立即依据已取得的内容调用 {run.submit_tool} 提交；没有取得依据的内容不要写。", True)
         run.tool_calls += 1
+        run.drafted = run.drafted or name.startswith("save_")
         if is_submit:
             run.submissions += 1
             run.stage = "validating"
@@ -974,6 +1016,13 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run.rethink = True
         run.turn_fresh = True  # 提交另有次数上限，退回不计入重复报错
         run.last_rejection = clip_activity(feedback, "head", 600)
+        # 同一原因连续退回说明上次的改法无效。原样重复反馈时模型往往原样重交，直到用完提交次数。
+        run.same_rejections = run.same_rejections + 1 if feedback == run.last_feedback else 1
+        run.last_feedback = feedback
+        if run.same_rejections > 1:
+            feedback += (f"\n\n注意：这是连续第 {run.same_rejections} 次因完全相同的原因被退回，上次的改法没有解决问题，"
+                         f"还可提交 {max(MAX_SUBMISSIONS - run.submissions, 0)} 次。不要再交同样的内容：请逐条对照上面的说明换一种改法；"
+                         "用 edits 一直改不对时，改为提交完整的 title 与 sections。")
         run.note_progress(run.submit_tool, feedback)
         run.record(run.submit_tool, feedback)
         run.stage = "repairing"
@@ -1018,6 +1067,7 @@ class StreamTracker:
         """处理一个模型增量。"""
         if chunk.content or chunk.tool_call_chunks or chunk.additional_kwargs.get("reasoning_content"):
             self.run.last_output = time.monotonic()
+            self.run.writing = next((p["name"] for p in chunk.tool_call_chunks or [] if p.get("name")), "") or self.run.writing or "说明文字"
         if chunk.id != self.message_id:
             self.finish()
             self.message_id = chunk.id
@@ -1177,7 +1227,8 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
              else "作者对结论的设计：说明要回答什么、按什么思路展开、写哪些内容、怎样排版。数据加工已按 polishedRules 完成，results 的 usedBy 写明每份结果要回答的问题，本会话只撰写、不加工。")
     return (f"{instructions}\n\n运行约束：\n"
             f"- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 {submit} 提交，提交即交付。\n"
-            f"- 读取/查询类工具可按需多次或同轮组合调用；提交类工具 {submit} 每轮仅调用一次。\n"
+            "- 查询前先对照设计思路列出结论要写的数字，同一轮一次发出全部查询；几十行以内的结果一次查整表，不要按对象逐个查，也不要重复核对已取得的内容。"
+            f"依据够用就立即撰写提交，不要为求完整继续探查。提交类工具 {submit} 每轮仅调用一次。\n"
             f"- 若 {submit} 返回错误，平台已保留上次提交：只用 edits 提交要改的部分（sections 与 references 填空数组），不要重写整份结论，也不要仅用纯文本结束。\n"
             "- 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。\n"
             "- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、"

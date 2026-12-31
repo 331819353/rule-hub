@@ -552,6 +552,66 @@ async def progress_limits() -> None:
         mcp_run.RUNAWAY_TURNS = cap
 
 
+async def query_forever() -> None:
+    """对外结论一直查询不提交：中途提醒收敛，最后几轮收回查询工具，使模型只能撰写提交，而不是用满轮次后什么都没有。"""
+
+    class Bound(ScriptedModel):
+        """记录每次请求声明的工具；一直查询，直到查询工具不再提供才提交。"""
+
+        offered: list[list[str]] = []
+        stubborn: bool = False
+
+        def bind_tools(self, tools, **kwargs):
+            self.offered.append([t.name for t in tools])
+            return self
+
+        def _next(self, messages) -> AIMessage:
+            closed = "query_dataset" not in self.offered[-1]
+            stop = closed and (not self.stubborn or len(self.offered[-1]) == 1)
+            self.script.insert(0, {"calls": [("submit_unit_conclusion", CONCLUSION)] if stop else [("query_dataset", {"x": str(len(self.seen))})]})
+            return super()._next(messages)
+
+    for stubborn, turns in ((False, 22), (True, 24)):
+        service, model = request(), Bound(script=[], seen=[], offered=[], stubborn=stubborn)
+        service.mode = "service"
+        mcp = NewRowsMcp(reject_first_submit=False, tools=("get_unit_context", "query_dataset", "compute", "submit_unit_conclusion"))
+        result = await run_mcp_skill(service, "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+        assert result["title"] == CONCLUSION["title"] and len(model.seen) == turns, len(model.seen)
+        assert "query_dataset" in model.offered[20] and model.offered[21] == ["compute", "submit_unit_conclusion"], model.offered[20:]
+        # 停用后仍照着前文调用查询时不执行，只说明应当提交。
+        assert sum(1 for c in mcp.calls if c[0] == "query_dataset") == 21, len(mcp.calls)
+        assert not said(model.seen[6], "还没有提交") and said(model.seen[7], "已进行 8 轮，还没有提交"), model.seen[7][-1]
+        assert not stubborn or said(model.seen[-1], "已停止")
+
+    # 编排预览按进展停止，不受影响；已提交过的运行被退回后仍可查询补齐依据。
+    state = SimpleNamespace(patient=False, req=SimpleNamespace(skill="rule-configuration"), submissions=1, turns=24, submit_tool="s", turn_limit=lambda: 24)
+    assert not RunState.withheld(state, "query_dataset")
+    state.submissions, state.patient = 0, True
+    assert not RunState.withheld(state, "query_dataset")
+
+
+async def same_rejections() -> None:
+    """因相同原因连续退回时提示换一种改法，首次退回不提示。"""
+
+    class Stubborn(FakeMcp):
+        """前两次提交都以相同原因退回。"""
+
+        def handler(self, request: httpx.Request) -> httpx.Response:
+            # 沿用基类的「首次退回」，并让第二次提交再以同样的原因退回。
+            done = sum(1 for c in self.calls if c[0] == "submit_unit_conclusion")
+            response = super().handler(request)
+            if done == 1 and sum(1 for c in self.calls if c[0] == "submit_unit_conclusion") == 2:
+                rejected = {"content": [{"type": "text", "text": "退回"}], "structuredContent": {"accepted": False, "feedback": "缺少明细板块"}, "isError": True}
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": json.loads(request.content)["id"], "result": rejected})
+            return response
+
+    submit = {"calls": [("submit_unit_conclusion", CONCLUSION)]}
+    model = ScriptedModel(script=[{"calls": [("query_dataset", {"x": "1"})]}, submit, submit, submit], seen=[])
+    result = await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(Stubborn().handler))
+    assert result["title"] == CONCLUSION["title"], result
+    assert not said(model.seen[2], "完全相同的原因") and said(model.seen[3], "连续第 2 次因完全相同的原因"), model.seen[-1]
+
+
 async def silent_model() -> None:
     """模型长时间没有任何输出时只重发这一轮；有输出的慢速回复不受影响。"""
 
@@ -600,6 +660,10 @@ async def silent_model() -> None:
         mcp = FakeMcp(reject_first_submit=False, tools=("get_topic_context", "save_topic_section", "submit_topic_conclusion"))
         await asyncio.wait_for(run_mcp_skill(request("analysis-topic"), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler)), 15)
         assert len(model.seen) == 3 and [c[0] for c in mcp.calls] == ["get_topic_context", "save_topic_section", "submit_topic_conclusion"], (len(model.seen), mcp.calls)
+        # 重发不能与卡住的请求完全相同，否则温度为 0 时往往再次卡住；说明只随该次请求发出，不留在之后的对话中。
+        first, resent, later = model.seen
+        assert not said(first, mcp_run.RESEND_HINT) and said(resent, mcp_run.RESEND_HINT) and not said(later, mcp_run.RESEND_HINT), model.seen
+        assert resent[:-1] == first, resent
     finally:
         mcp_run.TOPIC_SILENCE_SECONDS = topic
 
@@ -955,6 +1019,8 @@ async def main() -> None:
     await turn_limit()
     await repeated_errors()
     await progress_limits()
+    await query_forever()
+    await same_rejections()
     await silent_model()
     await other_skills()
     await recompute_wrap_up()
