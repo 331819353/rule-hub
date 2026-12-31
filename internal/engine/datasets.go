@@ -217,7 +217,9 @@ func AgentConfigIssues(cfg Config) []Issue {
 			if rule.Weight < 0 || rule.Weight > 100 {
 				issues = append(issues, issue(path+"/weight", "权重须为 0 至 100 的整数"))
 			}
-			if strings.TrimSpace(rule.Instruction) == "" {
+			// 点选式规则的草稿由平台生成，没有映射成功时内容为空且停用；原因已由规则本身的问题给出，不再要求填写作者看不到的指令。
+			derived := cfg.Structured() && group.path == "/config/agentLogicRules" && !rule.Enabled
+			if strings.TrimSpace(rule.Instruction) == "" && !derived {
 				issues = append(issues, issue(path+"/instruction", "请填写规则指令"))
 			}
 		}

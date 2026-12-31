@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -28,7 +29,7 @@ func operands(s engine.StructuredSubject) []structuredOperand {
 		out = append(out, structuredOperand{s.Aggregation, s.FieldID, s.Where})
 	}
 	if s.Operator != "" && s.RightFieldID != "" && !strings.HasPrefix(s.RightFieldID, engine.StructuredMetricRef) {
-		out = append(out, structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere})
+		out = append(out, structuredOperand{s.RightAgg(), s.RightFieldID, s.RightWhere})
 	}
 	return out
 }
@@ -421,18 +422,26 @@ func (c *structuredCompiler) relatedMetrics(rule engine.StructuredRule, dims []s
 // structuredHelperMark 是关联汇总步骤命名之前的占位写法，后接它在 helpers 中的位置。
 const structuredHelperMark = "\x00helper:"
 
-// nameHelpers 给关联汇总步骤命名，并把关联它们的步骤改为引用正式名称；编排时以「名称@编号」固定取该数据集上的结果。
+// nameHelpers 给辅助步骤（关联汇总与趋势判断）命名，并把关联它们的步骤改为引用正式名称；编排时以「名称@编号」固定取该数据集上的结果。
+// 趋势判断自己也可能用到关联汇总，因此排在后面的辅助步骤中的引用一并替换。
 func (c *structuredCompiler) nameHelpers(recipe *structuredRecipe, unique func(string) string) {
 	for i := range c.helpers {
 		h := &c.helpers[i]
-		h.Name = unique(recipe.Name + "：" + recipeNameText(h.Dataset) + "汇总")
-		for j := range recipe.Steps {
-			if recipe.Steps[j].With == structuredHelperMark+strconv.Itoa(i) {
-				recipe.Steps[j].With = h.Name
-				if h.ref != "" {
-					recipe.Steps[j].With += "@" + h.ref
+		h.Name = unique(recipe.Name + "：" + cmp.Or(h.label, recipeNameText(h.Dataset)+"汇总"))
+		name := h.Name
+		if h.ref != "" {
+			name += "@" + h.ref
+		}
+		rename := func(steps []mcpProcessStep) {
+			for j := range steps {
+				if steps[j].With == structuredHelperMark+strconv.Itoa(i) {
+					steps[j].With = name
 				}
 			}
+		}
+		rename(recipe.Steps)
+		for j := i + 1; j < len(c.helpers); j++ {
+			rename(c.helpers[j].Steps)
 		}
 	}
 }
@@ -483,22 +492,37 @@ func (c *structuredCompiler) baselines(st *analysisState) []mcpProcessStep {
 			st.bases[key], steps = column, append(steps, window)
 		}
 	}
-	for _, part := range st.rule.ActiveParts() {
+	for _, placed := range resultGroups(st.rule) {
+		add(placed.group)
+	}
+	return steps
+}
+
+// placedGroup 是业务规则中的一个条件组及其在配置中的路径。
+type placedGroup struct {
+	group engine.StructuredGroup
+	path  string
+}
+
+// resultGroups 按执行的先后列出各条业务规则在结果上判断的条件组：评分项、取舍与标记的各个分支。
+func resultGroups(rule engine.StructuredRule) []placedGroup {
+	var out []placedGroup
+	for _, part := range rule.ActiveParts() {
 		if part.Scoring != nil {
-			for _, item := range part.Scoring.Items {
-				add(item.StructuredGroup)
+			for i, item := range part.Scoring.Items {
+				out = append(out, placedGroup{item.StructuredGroup, fmt.Sprintf("%s/scoring/items/%d", part.Path, i)})
 			}
 		}
-		for _, f := range part.Filters {
-			add(f.StructuredGroup)
+		for i, f := range part.Filters {
+			out = append(out, placedGroup{f.StructuredGroup, fmt.Sprintf("%s/filters/%d", part.Path, i)})
 		}
-		for _, tag := range part.Tags {
-			for _, branch := range tag.Cases {
-				add(branch.StructuredGroup)
+		for i, tag := range part.Tags {
+			for j, branch := range tag.Cases {
+				out = append(out, placedGroup{branch.StructuredGroup, fmt.Sprintf("%s/tags/%d/cases/%d", part.Path, i, j)})
 			}
 		}
 	}
-	return steps
+	return out
 }
 
 // baseTerm 把与动态基准比较的条件落成判断，返回所需的准备步骤、判断与文字，如 超过全部结果平均值的 1.2 倍。

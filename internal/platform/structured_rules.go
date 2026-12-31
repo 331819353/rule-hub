@@ -26,7 +26,7 @@ import (
 //
 //	逐行规则   没有聚合：在明细上先后执行，筛选或标记逐行生效，并作为后续汇总的输入
 //	汇总规则   选择了聚合：维度相同的规则共用一次分组汇总，再按列表顺序逐条筛选或标记，结果每个维度组合一行
-//	趋势规则   持续增长、持续下降：按维度与期间汇总，与上期比较后统计连续满足的期数，结果每个维度组合一行
+//	趋势条件   持续增长、持续下降是指标的条件：另按维度与期间汇总并逐期比较，再把结论对齐到每个对象，见 structured_trend.go
 //
 // 带条件的指标、跨数据集与动态基准见 structured_related.go。
 //
@@ -55,6 +55,8 @@ type structuredRecipe struct {
 	Grain     []string         `json:"grain"`
 	Fields    []string         `json:"fields"`
 	ref       string
+	// label 是辅助步骤的名称后缀，为空时按数据集命名（见 nameHelpers）。
+	label string
 }
 
 // structuredPlan 是一组结构化规则的映射结果：Sentences 是各规则的文字表述，Refs 是各规则在算子链路中的编号，
@@ -194,26 +196,16 @@ func compileStructuredRules(rules []engine.StructuredRule, datasets []structured
 			plan.Columns[rule.RuleID] = structuredDraftColumns(rule, *ds, byDataset)
 			continue
 		}
-		if rule.Kind == engine.StructuredKindTrend {
-			sentence = c.sentence(rule)
-			if len(c.issues) == 0 {
-				period := c.byID[rule.Condition.PeriodFieldID]
-				base = recipeNameText(c.subjectAlias(rule.Subject)) + "按" + recipeNameText(period.Field) + map[bool]string{true: "增长", false: "下降"}[rule.Condition.Operator == engine.StructuredOpRising] + "趋势"
-				recipe.Steps, recipe.Fields = c.trendSteps(rule)
-				recipe.Grain = c.dimensionNames(rule)
-			}
-		} else {
-			recipe.Steps, recipe.Fields, recipe.Grain, sentence = c.analysis(rule)
-			base = "明细结果"
-			if rule.Grouped() {
-				base = summaryRecipeName(c.dimensionNames(rule))
-			}
-			// 选了模板的规则按模板命名，如「按门店评分结果」，多条规则的结果一眼可分。
-			// 有多条业务规则时，结果由它们共同决定，不按其中一条命名。
-			if active := rule.ActiveParts(); len(active) == 1 && structuredResultNames[active[0].Template] != "" {
-				kind := structuredResultNames[active[0].Template]
-				base = strings.NewReplacer("汇总结果", kind, "明细结果", "明细"+kind).Replace(base)
-			}
+		recipe.Steps, recipe.Fields, recipe.Grain, sentence = c.analysis(rule)
+		base = "明细结果"
+		if rule.Grouped() {
+			base = summaryRecipeName(c.dimensionNames(rule))
+		}
+		// 选了模板的规则按模板命名，如「按门店评分结果」，多条规则的结果一眼可分。
+		// 有多条业务规则时，结果由它们共同决定，不按其中一条命名。
+		if active := rule.ActiveParts(); len(active) == 1 && structuredResultNames[active[0].Template] != "" {
+			kind := structuredResultNames[active[0].Template]
+			base = strings.NewReplacer("汇总结果", kind, "明细结果", "明细"+kind).Replace(base)
 		}
 		if len(c.issues) == 0 {
 			plan.Columns[rule.RuleID] = c.outputs(rule, &recipe, &sentence)
@@ -314,9 +306,9 @@ func (r *draftRule) discard(field string) bool {
 
 // structuredDraftColumns 给出尚未填写完整的规则可以输出的字段，使作者填写条件的同时就能选择输出，不必等到全部填完。
 // 结果有哪些字段只取决于对象、指标与各条规则新增的列，与条件的内容无关：这里把条件换成必然成立的占位条件，
-// 去掉过滤、取舍与排序，再逐个去掉仍有问题的指标、维度、关联或规则，直到可以编译。趋势规则的字段是固定的一组，不在此处理。
+// 去掉过滤、取舍与排序，再逐个去掉仍有问题的指标、维度、关联或规则，直到可以编译。
 func structuredDraftColumns(rule engine.StructuredRule, ds structuredDataset, byDataset map[string]*structuredDataset) []structuredColumn {
-	if rule.Kind == engine.StructuredKindTrend || len(ds.Columns) == 0 {
+	if len(ds.Columns) == 0 {
 		return nil
 	}
 	draft := draftRule{rule}
@@ -503,7 +495,7 @@ func (c *structuredCompiler) subjectAlias(s engine.StructuredSubject) string {
 		}
 		return name + structuredArithmeticNames[s.Operator] + number
 	}
-	name += structuredArithmeticNames[s.Operator] + c.sideColumn(structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere})
+	name += structuredArithmeticNames[s.Operator] + c.sideColumn(structuredOperand{s.RightAgg(), s.RightFieldID, s.RightWhere})
 	if s.Operator == "/" {
 		name += "之比"
 	}
@@ -512,10 +504,8 @@ func (c *structuredCompiler) subjectAlias(s engine.StructuredSubject) string {
 
 // subjectText 是对象的文字表述，并检查字段是否存在、类型是否与聚合及运算相符。suffix 是对象在规则中的路径。
 func (c *structuredCompiler) subjectText(s engine.StructuredSubject, suffix string) (string, bool) {
-	agg := structuredAggNames[s.Aggregation]
-	counted := s.Aggregation == engine.StructuredAggCount || s.Aggregation == engine.StructuredAggCountDistinct
 	// operand 是一侧的文字：关联数据集的字段注明数据集，带统计条件时在后面写明只统计哪些明细。
-	operand := func(id string, col engine.Column, where *engine.StructuredGroup, at string) string {
+	operand := func(id, agg string, col engine.Column, where *engine.StructuredGroup, at string) string {
 		text := "「" + col.Field + "」" + agg
 		if link := c.linkOf(id); link != nil && col.Field == link.raw[id] {
 			text = "「" + link.ds.Name + "」的" + text
@@ -537,7 +527,9 @@ func (c *structuredCompiler) subjectText(s engine.StructuredSubject, suffix stri
 		return text
 	}
 	// side 是运算一侧的文字：引用其他指标时写它的结果列；尚未算出时（汇总前的检查）只确认写法，不检查类型。
-	side := func(id string, where *engine.StructuredGroup, at, whereAt, what string) (string, bool) {
+	side := func(id, aggregation string, where *engine.StructuredGroup, at, whereAt, what string) (string, bool) {
+		agg := structuredAggNames[aggregation]
+		counted := aggregation == engine.StructuredAggCount || aggregation == engine.StructuredAggCountDistinct
 		if ref, ok := strings.CutPrefix(id, engine.StructuredMetricRef); ok {
 			target, known := c.metrics[ref]
 			if known && !target.numeric {
@@ -551,20 +543,20 @@ func (c *structuredCompiler) subjectText(s engine.StructuredSubject, suffix stri
 		}
 		switch {
 		case engine.NumericFieldType(col.Type) || counted:
-		case s.Aggregation == engine.StructuredAggSum || s.Aggregation == engine.StructuredAggAvg:
+		case aggregation == engine.StructuredAggSum || aggregation == engine.StructuredAggAvg:
 			c.fail(suffix+"/aggregation", "「%s」不是数值，不能求%s", col.Field, agg)
 		case s.Operator != "":
 			c.fail(suffix+"/operator", "「%s」不是数值，不能参与运算", col.Field)
 		}
-		return operand(id, col, where, whereAt), true
+		return operand(id, agg, col, where, whereAt), true
 	}
-	text, ok := side(s.FieldID, s.Where, suffix+"/fieldId", suffix+"/where", "所选的指标或属性")
+	text, ok := side(s.FieldID, s.Aggregation, s.Where, suffix+"/fieldId", suffix+"/where", "所选的指标或属性")
 	if !ok || s.Operator == "" {
 		return text, ok
 	}
 	right, constant := s.Constant()
 	if !constant {
-		if right, ok = side(s.RightFieldID, s.RightWhere, suffix+"/rightFieldId", suffix+"/rightWhere", "参与运算的第二个指标"); !ok {
+		if right, ok = side(s.RightFieldID, s.RightAgg(), s.RightWhere, suffix+"/rightFieldId", suffix+"/rightWhere", "参与运算的第二个指标"); !ok {
 			return "", false
 		}
 	}
@@ -604,53 +596,6 @@ func (c *structuredCompiler) termText(operator string, value, upper any, numeric
 	} else {
 		return fmt.Sprintf("%s「%v」", structuredCompareNames[operator], v)
 	}
-}
-
-// sentence 生成趋势规则的文字表述，例如：「销售额」合计在「区域」下按「月份」持续增长时过滤。
-func (c *structuredCompiler) sentence(rule engine.StructuredRule) string {
-	cond := rule.Condition
-	subject, ok := c.subjectText(rule.Subject, "/subject")
-	if !ok {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString(subject)
-	if len(rule.Dimensions) > 0 {
-		names := make([]string, 0, len(rule.Dimensions))
-		for i, id := range rule.Dimensions {
-			if col, ok := c.column(id, fmt.Sprintf("/dimensions/%d", i), "所选的维度"); ok {
-				names = append(names, col.Field)
-			}
-		}
-		b.WriteString("在「" + strings.Join(names, "、") + "」下")
-	} else {
-		b.WriteString("（全部数据）")
-	}
-	period, ok := c.column(cond.PeriodFieldID, "/condition/periodFieldId", "所选的期间字段")
-	if !ok {
-		return ""
-	}
-	if !c.numericSubject(rule.Subject) {
-		c.fail("/condition/operator", "只有数值才能判断持续增长或下降")
-	}
-	b.WriteString("按「" + period.Field + "」")
-	if cond.Periods > 0 {
-		fmt.Fprintf(&b, "最近 %d 期", cond.Periods)
-	}
-	b.WriteString(map[bool]string{true: "持续增长", false: "持续下降"}[cond.Operator == engine.StructuredOpRising])
-	switch rule.Action.Type {
-	case engine.StructuredActionKeep:
-		b.WriteString("时保留")
-	case engine.StructuredActionDrop:
-		b.WriteString("时过滤")
-	default:
-		b.WriteString("时标记为「" + rule.Action.Label + "」")
-	}
-	text := b.String()
-	if scope := c.scopeText(rule); scope != "" {
-		text = scope + "；" + text
-	}
-	return text
 }
 
 // value 规范化比较值：对象是数值时比较值也须是数值，并转成 JSON 数值，避免按文字比较。
@@ -693,7 +638,7 @@ func (c *structuredCompiler) formula(s engine.StructuredSubject) string {
 	right, constant := s.Constant()
 	switch {
 	case !constant:
-		right = c.sideExpr(structuredOperand{s.Aggregation, s.RightFieldID, s.RightWhere})
+		right = c.sideExpr(structuredOperand{s.RightAgg(), s.RightFieldID, s.RightWhere})
 	case strings.HasPrefix(right, "-"):
 		// 负数加括号，避免与前面的运算符连在一起。
 		right = "(" + right + ")"
@@ -716,15 +661,19 @@ func (c *structuredCompiler) sideExpr(o structuredOperand) string {
 const structuredExprLimit = 600
 
 // match 把一个条件落到字段 field 上。排名条件需要先写出名次，这一步随 pre 返回。suffix 是条件在规则中的路径。
-func (c *structuredCompiler) match(operator string, value, upper any, numeric bool, field string, frame *structuredFrame, suffix string) (pre []mcpProcessStep, m structuredMatch) {
+func (c *structuredCompiler) match(operator string, value, upper any, numeric bool, field string, partition []string, frame *structuredFrame, suffix string) (pre []mcpProcessStep, m structuredMatch) {
 	one := func(op string, v any) mcpDatasetFilter { return mcpDatasetFilter{Field: field, Op: op, Value: v} }
 	null := mcpDatasetFilter{Field: field, Op: "is_null"}
 	m.hitMatch, m.missMatch = "all", "all"
 	switch op := operator; {
 	case op == engine.StructuredOpTop || op == engine.StructuredOpBottom:
 		n, _ := engine.WholeNumber(value)
-		rank := frame.add(field + map[bool]string{true: "名次", false: "倒数名次"}[op == engine.StructuredOpTop])
-		pre = append(pre, c.rankSteps(field, rank, op == engine.StructuredOpTop, nil, frame)...)
+		scope := ""
+		if len(partition) > 0 {
+			scope = "同" + strings.Join(partition, "同")
+		}
+		rank := frame.add(field + scope + map[bool]string{true: "名次", false: "倒数名次"}[op == engine.StructuredOpTop])
+		pre = append(pre, c.rankSteps(field, rank, op == engine.StructuredOpTop, partition, frame)...)
 		m.hit = []mcpDatasetFilter{{Field: rank, Op: "lte", Value: n}}
 		m.miss = []mcpDatasetFilter{{Field: rank, Op: "gt", Value: n}}
 	case op == engine.StructuredOpBetween:
@@ -768,27 +717,6 @@ func (c *structuredCompiler) rankSteps(field, alias string, descending bool, par
 	return []mcpProcessStep{window, blank}
 }
 
-// act 按动作生成步骤：保留按命中条件筛选，过滤按相反条件筛选，标记新增一列「是」「否」。
-func (c *structuredCompiler) act(rule engine.StructuredRule, m structuredMatch, frame *structuredFrame) mcpProcessStep {
-	switch rule.Action.Type {
-	case engine.StructuredActionKeep:
-		step := c.step("filter")
-		step.Conditions, step.Match = m.hit, m.hitMatch
-		return step
-	case engine.StructuredActionDrop:
-		step := c.step("filter")
-		step.Conditions, step.Match = m.miss, m.missMatch
-		return step
-	}
-	step := c.step("derive")
-	if frame.has(rule.Action.Label) {
-		c.fail("/action/label", "标记列「%s」与已有字段或其他规则的标记重名，请换一个名称", rule.Action.Label)
-	}
-	step.Field = frame.add(rule.Action.Label)
-	step.Cases, step.Default = []mcpDeriveCase{{When: m.hit, Match: m.hitMatch, Value: "是"}}, "否"
-	return step
-}
-
 // structuredTarget 是条件或排序引用的对象在当前结果中的列，以及它是否为数值、文字中怎样称呼。
 type structuredTarget struct {
 	column  string
@@ -810,6 +738,10 @@ type analysisState struct {
 	bases map[string]string
 	// scores 是各条评分规则的总分列，键为引用总分的写法（见 engine.StructuredScoreRef）。
 	scores map[string]structuredTarget
+	// trends 是各趋势条件的判断列，键见 trendKey。
+	trends map[string]string
+	// aligned 是没有维度时对齐辅助步骤所用的列。
+	aligned string
 }
 
 // target 解析条件或排序的引用：指标取它的结果列（带变换时为变换后的列），字段须在当前结果中（分组后只剩维度）。
@@ -851,6 +783,23 @@ func (c *structuredCompiler) bracket(st *analysisState, g engine.StructuredGroup
 	return append(pre, mark), []mcpDatasetFilter{{Field: mark.Field, Op: "eq", Value: 1}}, text, true
 }
 
+// together 把须同时满足的几个判断先逐行标成一列（1 或 0），使它们能作为一个条件用「或」与其他条件相连。
+func (c *structuredCompiler) together(st *analysisState, hit []mcpDatasetFilter) (mcpProcessStep, []mcpDatasetFilter) {
+	mark := c.step("derive")
+	mark.Field = st.frame.helper("区间条件")
+	mark.Cases, mark.Default = []mcpDeriveCase{{When: hit, Match: "all", Value: 1}}, 0
+	return mark, []mcpDatasetFilter{{Field: mark.Field, Op: "eq", Value: 1}}
+}
+
+// within 是占比与排名的比较范围：指定了字段时只在它取值相同的结果中比较；规则另指定了期间时同时限定在同一期间内。
+func (c *structuredCompiler) within(rule engine.StructuredRule, id string) []string {
+	var fields []string
+	if period, ok := c.byID[rule.PeriodFieldID]; ok && rule.PeriodFieldID != "" && rule.PeriodFieldID != id {
+		fields = append(fields, period.Field)
+	}
+	return append(fields, c.byID[id].Field)
+}
+
 // group 把一组条件落到当前结果上：返回排名等前置步骤、命中条件与文字。条件之间为「或」时每个条件只能展开成一个判断。
 func (c *structuredCompiler) group(st *analysisState, g engine.StructuredGroup, suffix string) (pre []mcpProcessStep, hit []mcpDatasetFilter, match, text string, ok bool) {
 	match = cmp.Or(g.Match, "all")
@@ -869,6 +818,14 @@ func (c *structuredCompiler) group(st *analysisState, g engine.StructuredGroup, 
 		if !found {
 			return nil, nil, "", "", false
 		}
+		if t.Trend() {
+			filter, words, valid := c.trendTerm(st, t, target, at)
+			if !valid {
+				return nil, nil, "", "", false
+			}
+			hit, texts = append(hit, filter), append(texts, target.text+words)
+			continue
+		}
 		if t.Base != nil {
 			steps, filter, words, valid := c.baseTerm(st, t, target, at)
 			if !valid {
@@ -880,12 +837,31 @@ func (c *structuredCompiler) group(st *analysisState, g engine.StructuredGroup, 
 		}
 		if t.Operator == engine.StructuredOpWithin {
 			filters, words := c.withinTerm(t, target, at)
+			if match == "any" {
+				mark, one := c.together(st, filters)
+				pre, filters = append(pre, mark), one
+			}
 			hit, texts = append(hit, filters...), append(texts, target.text+words)
 			continue
 		}
-		steps, m := c.match(t.Operator, t.Value, t.Upper, target.numeric, target.column, st.frame, at)
+		var partition []string
+		if t.Within != "" && (engine.StructuredCondition{Operator: t.Operator}).Ranked() {
+			if _, ok := c.column(t.Within, at+"/within", "排名的范围"); !ok {
+				return nil, nil, "", "", false
+			}
+			partition = c.within(st.rule, t.Within)
+		}
+		steps, m := c.match(t.Operator, t.Value, t.Upper, target.numeric, target.column, partition, st.frame, at)
 		pre = append(pre, steps...)
+		if match == "any" && len(m.hit) > 1 {
+			// 「介于」要同时满足两个界限，与其他条件用「或」相连时先单独判断。
+			mark, one := c.together(st, m.hit)
+			pre, m.hit = append(pre, mark), one
+		}
 		hit = append(hit, m.hit...)
+		if len(partition) > 0 {
+			target.text += "在同一「" + strings.Join(partition, "、") + "」内"
+		}
 		texts = append(texts, strings.TrimSpace(target.text+c.termText(t.Operator, t.Value, t.Upper, target.numeric, at)))
 	}
 	return pre, hit, match, strings.Join(texts, map[bool]string{true: " 或 ", false: " 且 "}[match == "any"]), true
@@ -935,6 +911,7 @@ var structuredTransformNames = map[string]string{engine.StructuredTransformShare
 //	范围     filter（在明细上）
 //	维度指标 aggregate，两个字段的运算再 derive；不分组时只 derive
 //	变换     占比、排名、累计用 window，环比、同比用 compare_period
+//	趋势     持续增长、下降在另一套步骤中按期间判断，再用 join 对齐到每个对象
 //	评分     每个评分项 derive 一列得分，再 derive 总分
 //	取舍     保留为 filter；过滤先标出命中的行再去掉，使「且」「或」与空值的含义都与保留一致
 //	标记     derive（多分支），只列出命中的结果时再 filter
@@ -947,159 +924,21 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		frame.fields = append(frame.fields, col.Field)
 	}
 	st := &analysisState{rule: rule, frame: frame, metrics: map[string]structuredTarget{}, scores: map[string]structuredTarget{}, grouped: rule.Grouped()}
-	// rounds 是把占比取整到两位小数的步骤，放在最后：条件、排序与其他指标都用未取整的数值，接近界限时不会因取整误判。
-	var rounds []mcpProcessStep
-	c.metrics = st.metrics
 	var parts []string
 	parts = append(parts, c.relatedText()...)
 	if text := c.scopeText(rule); text != "" {
 		parts = append(parts, text)
 	}
-	c.nameOperands(rule)
-	steps = append(steps, c.lookupSteps(rule, frame)...)
-	steps = append(steps, c.scopeSteps(rule, frame)...)
-
-	dims := make([]string, 0, len(rule.Dimensions))
-	for i, id := range rule.Dimensions {
-		if col, ok := c.column(id, fmt.Sprintf("/dimensions/%d", i), "所选的维度"); ok {
-			dims = append(dims, col.Field)
-		}
+	steps, rounds, grain, text, ok := c.measures(st)
+	if !ok {
+		return nil, nil, nil, ""
 	}
-	period := c.byID[rule.PeriodFieldID].Field
-	// others 是期间以外的维度：累计、环比与同比在这些维度内按期间先后计算。
-	others := slices.DeleteFunc(slices.Clone(dims), func(name string) bool { return name == period })
-	grain = c.ds.Key
-	var metricTexts []string
-	if st.grouped {
-		aggregate := c.step("aggregate")
-		aggregate.GroupBy = dims
-		for i, m := range rule.Metrics {
-			if _, ok := c.subjectText(m.StructuredSubject, fmt.Sprintf("/metrics/%d", i)); !ok {
-				return nil, nil, nil, ""
-			}
-		}
-		if len(c.issues) > 0 {
-			return nil, nil, nil, ""
-		}
-		var own []structuredOperand
-		for _, m := range rule.Metrics {
-			own = append(own, slices.DeleteFunc(operands(m.StructuredSubject), func(o structuredOperand) bool { return c.linkOf(o.field) != nil })...)
-		}
-		if len(own) == 0 {
-			c.fail("/metrics", "请至少保留一个来自「%s」的指标；只统计关联数据集时，请直接把它选为规则的数据集", c.ds.Name)
-			return nil, nil, nil, ""
-		}
-		pre, metrics := c.aggregateOperands(own, frame, c.operandAlias)
-		steps, aggregate.Metrics = append(steps, pre...), metrics
-		frame.fields = slices.Clone(dims)
-		for _, m := range aggregate.Metrics {
-			if frame.has(m.Alias) {
-				c.fail("/metrics", "汇总列「%s」与维度重名，请调整维度或指标", m.Alias)
-			}
-			frame.fields = append(frame.fields, m.Alias)
-		}
-		steps = append(steps, aggregate)
-		steps = append(steps, c.relatedMetrics(rule, dims, frame)...)
-		grain = dims
-	}
-	// 被引用的指标先算；循环引用已由规则检查报告。
-	order, _ := rule.MetricOrder()
-	for _, i := range order {
-		m, at := rule.Metrics[i], fmt.Sprintf("/metrics/%d", i)
-		text, ok := c.subjectText(m.StructuredSubject, at)
-		if !ok {
-			return nil, nil, nil, ""
-		}
-		// 单个字段的指标起了名称时，用一步派生把汇总列复制为该名称，原列保留供其他指标使用。
-		column, derive := c.arithmetic(m.StructuredSubject, m.Name, frame)
-		if m.Operator == "" && m.Name != "" && m.Name != column {
-			if frame.has(m.Name) {
-				c.fail(at+"/name", "指标名称「%s」与已有字段重名，请换一个名称", m.Name)
-			}
-			rename := c.step("derive")
-			rename.Field = frame.add(m.Name)
-			if c.numericSubject(m.StructuredSubject) {
-				rename.Expr = "{" + column + "}"
-			} else {
-				// 算式只算数值，文字与日期（如「最近月份」）用算式复制会变成空值，改为有值时直接取原值。
-				rename.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{{Field: column, Op: "is_not_null"}}, Match: "all", Value: "{" + column + "}"}}
-			}
-			derive, column = append(derive, rename), rename.Field
-		}
-		steps = append(steps, derive...)
-		if m.Operator != "" && m.Name != "" {
-			// 写明名称对应的算法，后面的条件与其他指标只引用名称。
-			text = "「" + column + "」（" + text + "）"
-		}
-		numeric := c.numericSubject(m.StructuredSubject)
-		target := structuredTarget{column: column, numeric: numeric, text: "「" + column + "」"}
-		if m.Operator != "" && m.Transform == "" {
-			target.expr = c.formula(m.StructuredSubject)
-		}
-		if m.Operator == "" && m.Transform == "" && (m.Aggregation == engine.StructuredAggMax || m.Aggregation == engine.StructuredAggMin) {
-			target.kind = c.byID[m.FieldID].Type
-		}
-		if m.Transform != "" {
-			if !numeric {
-				c.fail(at+"/transform", "只有数值指标才能求%s", structuredTransformNames[m.Transform])
-			}
-			window := c.step("window")
-			switch m.Transform {
-			case engine.StructuredTransformShare, engine.StructuredTransformRank:
-				// 有期间时在每个期间内比较，否则在全部结果中比较。
-				if period != "" {
-					window.PartitionBy = []string{period}
-				}
-				suffix := structuredTransformNames[m.Transform]
-				if m.Transform == engine.StructuredTransformShare {
-					suffix = shareSuffix(period != "")
-				}
-				target.column = frame.add(column + suffix)
-				if m.Transform == engine.StructuredTransformRank {
-					steps = append(steps, c.rankSteps(column, target.column, true, window.PartitionBy, frame)...)
-				} else {
-					window.Windows = []mcpWindowFunc{{Alias: target.column, Fn: "share", Field: column}}
-					// 占比是百分数，保留两位小数便于阅读。
-					round := c.step("derive")
-					round.Field, round.Expr = target.column, "round({"+target.column+"}, 2)"
-					steps, rounds = append(steps, window), append(rounds, round)
-				}
-			case engine.StructuredTransformCumulative:
-				target.column = frame.add(column + "累计")
-				window.PartitionBy, window.OrderBy = others, []mcpDatasetOrder{{Field: period, Direction: "asc"}}
-				window.Windows = []mcpWindowFunc{{Alias: target.column, Fn: "cumsum", Field: column}}
-				steps = append(steps, window)
-			default:
-				compare := c.step("compare_period")
-				compare.Period, compare.Mode, compare.PartitionBy, compare.Fields = period, m.Transform, others, []string{column}
-				base := column + map[bool]string{true: "_上期", false: "_同期"}[m.Transform == engine.StructuredTransformMoM]
-				target.column = column + "_" + structuredTransformNames[m.Transform]
-				if frame.has(base) || frame.has(target.column) {
-					c.fail(at+"/transform", "同一个指标的%s只需添加一次", structuredTransformNames[m.Transform])
-				}
-				frame.fields = append(frame.fields, base, target.column)
-				steps = append(steps, compare)
-			}
-			target.text = "「" + target.column + "」"
-			if m.Transform == engine.StructuredTransformShare {
-				text += shareSuffix(period != "")
-			} else {
-				text += "的" + structuredTransformNames[m.Transform]
-			}
-		}
-		st.metrics[m.ID] = target
-		metricTexts = append(metricTexts, text)
-	}
-	switch {
-	case st.grouped && len(dims) > 0:
-		parts = append(parts, "按「"+strings.Join(dims, "、")+"」统计"+strings.Join(metricTexts, "、"))
-	case st.grouped:
-		parts = append(parts, "对全部数据统计"+strings.Join(metricTexts, "、"))
-	case len(metricTexts) > 0:
-		parts = append(parts, "逐行计算"+strings.Join(metricTexts, "、"))
+	if text != "" {
+		parts = append(parts, text)
 	}
 
 	steps = append(steps, c.baselines(st)...)
+	steps = append(steps, c.trends(st)...)
 	for _, part := range rule.ActiveParts() {
 		more, texts := c.part(st, part)
 		steps = append(steps, more...)
@@ -1150,6 +989,188 @@ func (c *structuredCompiler) analysis(rule engine.StructuredRule) (steps []mcpPr
 		steps, parts = append(steps, all), append(parts, "列出「"+c.ds.Name+"」的明细")
 	}
 	return steps, frame.fields, grain, strings.Join(parts, "；")
+}
+
+// measures 是分析规则中取舍与标记之前的部分：带入关联字段、按范围筛选、按维度汇总，并算出各指标及其变换。
+// 各指标的结果列登记到 st.metrics。rounds 是把占比取整到两位小数的步骤，由调用方放在最后：
+// 条件、排序与其他指标都用未取整的数值，接近界限时不会因取整误判。text 是统计内容的文字；规则有问题时 ok 为假。
+func (c *structuredCompiler) measures(st *analysisState) (steps, rounds []mcpProcessStep, grain []string, text string, ok bool) {
+	rule, frame := st.rule, st.frame
+	c.metrics = st.metrics
+	c.nameOperands(rule)
+	steps = append(steps, c.lookupSteps(rule, frame)...)
+	steps = append(steps, c.scopeSteps(rule, frame)...)
+
+	dims := make([]string, 0, len(rule.Dimensions))
+	for i, id := range rule.Dimensions {
+		if col, ok := c.column(id, fmt.Sprintf("/dimensions/%d", i), "所选的维度"); ok {
+			dims = append(dims, col.Field)
+		}
+	}
+	period := c.byID[rule.PeriodFieldID].Field
+	grain = c.ds.Key
+	var metricTexts []string
+	if st.grouped {
+		aggregate := c.step("aggregate")
+		aggregate.GroupBy = dims
+		for i, m := range rule.Metrics {
+			if _, ok := c.subjectText(m.StructuredSubject, fmt.Sprintf("/metrics/%d", i)); !ok {
+				return nil, nil, nil, "", false
+			}
+		}
+		if len(c.issues) > 0 {
+			return nil, nil, nil, "", false
+		}
+		var own []structuredOperand
+		for _, m := range rule.Metrics {
+			own = append(own, slices.DeleteFunc(operands(m.StructuredSubject), func(o structuredOperand) bool { return c.linkOf(o.field) != nil })...)
+		}
+		if len(own) == 0 {
+			c.fail("/metrics", "请至少保留一个来自「%s」的指标；只统计关联数据集时，请直接把它选为规则的数据集", c.ds.Name)
+			return nil, nil, nil, "", false
+		}
+		pre, metrics := c.aggregateOperands(own, frame, c.operandAlias)
+		steps, aggregate.Metrics = append(steps, pre...), metrics
+		frame.fields = slices.Clone(dims)
+		for _, m := range aggregate.Metrics {
+			if frame.has(m.Alias) {
+				c.fail("/metrics", "汇总列「%s」与维度重名，请调整维度或指标", m.Alias)
+			}
+			frame.fields = append(frame.fields, m.Alias)
+		}
+		steps = append(steps, aggregate)
+		steps = append(steps, c.relatedMetrics(rule, dims, frame)...)
+		grain = dims
+	}
+	// 被引用的指标先算；循环引用已由规则检查报告。
+	order, _ := rule.MetricOrder()
+	for _, i := range order {
+		m, at := rule.Metrics[i], fmt.Sprintf("/metrics/%d", i)
+		text, ok := c.subjectText(m.StructuredSubject, at)
+		if !ok {
+			return nil, nil, nil, "", false
+		}
+		// 单个字段的指标起了名称时，用一步派生把汇总列复制为该名称，原列保留供其他指标使用。
+		column, derive := c.arithmetic(m.StructuredSubject, m.Name, frame)
+		if m.Operator == "" && m.Name != "" && m.Name != column {
+			if frame.has(m.Name) {
+				c.fail(at+"/name", "指标名称「%s」与已有字段重名，请换一个名称", m.Name)
+			}
+			rename := c.step("derive")
+			rename.Field = frame.add(m.Name)
+			if c.numericSubject(m.StructuredSubject) {
+				rename.Expr = "{" + column + "}"
+			} else {
+				// 算式只算数值，文字与日期（如「最近月份」）用算式复制会变成空值，改为有值时直接取原值。
+				rename.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{{Field: column, Op: "is_not_null"}}, Match: "all", Value: "{" + column + "}"}}
+			}
+			derive, column = append(derive, rename), rename.Field
+		}
+		steps = append(steps, derive...)
+		if m.Operator != "" && m.Name != "" {
+			// 写明名称对应的算法，后面的条件与其他指标只引用名称。
+			text = "「" + column + "」（" + text + "）"
+		}
+		numeric := c.numericSubject(m.StructuredSubject)
+		target := structuredTarget{column: column, numeric: numeric, text: "「" + column + "」"}
+		if m.Operator != "" && m.Transform == "" {
+			target.expr = c.formula(m.StructuredSubject)
+		}
+		if m.Operator == "" && m.Transform == "" && (m.Aggregation == engine.StructuredAggMax || m.Aggregation == engine.StructuredAggMin) {
+			target.kind = c.byID[m.FieldID].Type
+		}
+		if m.Transform != "" {
+			if !numeric {
+				c.fail(at+"/transform", "只有数值指标才能求%s", structuredTransformNames[m.Transform])
+			}
+			// 期间按指标自己的设置，没有时用规则的期间；others 是期间以外的维度，累计、环比与同比在这些维度内按期间先后计算。
+			by, transformText := c.byID[rule.TransformPeriod(m)].Field, "的"+structuredTransformNames[m.Transform]
+			others := slices.DeleteFunc(slices.Clone(dims), func(name string) bool { return name == by })
+			if id := rule.TransformPeriod(m); id != "" {
+				if _, ok := c.column(id, at+"/periodFieldId", "所选的期间字段"); !ok {
+					return nil, nil, nil, "", false
+				}
+				if m.PeriodFieldID != "" && m.PeriodFieldID != rule.PeriodFieldID {
+					transformText = "按「" + by + "」" + transformText
+				}
+			}
+			window := c.step("window")
+			switch m.Transform {
+			case engine.StructuredTransformShare, engine.StructuredTransformRank:
+				// 有期间时在每个期间内比较；指定了范围时只在同一取值内比较，否则在全部结果中比较。
+				if period != "" {
+					window.PartitionBy = []string{period}
+				}
+				scope := ""
+				if m.Within != "" {
+					if _, ok := c.column(m.Within, at+"/within", "占比与排名的范围"); !ok {
+						return nil, nil, nil, "", false
+					}
+					window.PartitionBy = c.within(rule, m.Within)
+					scope = "同" + strings.Join(window.PartitionBy, "同")
+				}
+				suffix := scope + structuredTransformNames[m.Transform]
+				if m.Transform == engine.StructuredTransformShare {
+					if suffix = shareSuffix(period != ""); scope != "" {
+						suffix = "占" + scope + "的比例"
+					}
+				}
+				transformText = suffix
+				target.column = frame.add(column + suffix)
+				if m.Transform == engine.StructuredTransformRank {
+					steps = append(steps, c.rankSteps(column, target.column, true, window.PartitionBy, frame)...)
+				} else {
+					window.Windows = []mcpWindowFunc{{Alias: target.column, Fn: "share", Field: column}}
+					// 占比是百分数，保留两位小数便于阅读。
+					round := c.step("derive")
+					round.Field, round.Expr = target.column, "round({"+target.column+"}, 2)"
+					steps, rounds = append(steps, window), append(rounds, round)
+				}
+			case engine.StructuredTransformCumulative:
+				target.column = frame.add(column + "累计")
+				window.PartitionBy, window.OrderBy = others, []mcpDatasetOrder{{Field: by, Direction: "asc"}}
+				window.Windows = []mcpWindowFunc{{Alias: target.column, Fn: "cumsum", Field: column}}
+				steps = append(steps, window)
+			default:
+				compare := c.step("compare_period")
+				compare.Period, compare.Mode, compare.PartitionBy, compare.Fields = by, m.Transform, others, []string{column}
+				base := column + map[bool]string{true: "_上期", false: "_同期"}[m.Transform == engine.StructuredTransformMoM]
+				target.column = column + "_" + structuredTransformNames[m.Transform]
+				if frame.has(base) || frame.has(target.column) {
+					c.fail(at+"/transform", "同一个指标的%s只需添加一次", structuredTransformNames[m.Transform])
+				}
+				if !slices.Contains(dims, by) {
+					// 期间不是维度：结果每个对象一行，取最近一期与它的上期（同期）比较。
+					latest, ok := c.latestChange(st, m, column, base, target.column, at)
+					if !ok {
+						return nil, nil, nil, "", false
+					}
+					steps = append(steps, latest...)
+					transformText = "最近一期按「" + by + "」" + "的" + structuredTransformNames[m.Transform]
+					break
+				}
+				frame.fields = append(frame.fields, base, target.column)
+				steps = append(steps, compare)
+			}
+			target.text = "「" + target.column + "」"
+			if m.Transform == engine.StructuredTransformRank && m.Within == "" {
+				transformText = "的" + transformText
+			}
+			text += transformText
+		}
+		st.metrics[m.ID] = target
+		metricTexts = append(metricTexts, text)
+	}
+	switch {
+	case st.grouped && len(dims) > 0:
+		text = "按「" + strings.Join(dims, "、") + "」统计" + strings.Join(metricTexts, "、")
+	case st.grouped:
+		text = "对全部数据统计" + strings.Join(metricTexts, "、")
+	case len(metricTexts) > 0:
+		text = "逐行计算" + strings.Join(metricTexts, "、")
+	}
+
+	return steps, rounds, grain, text, true
 }
 
 // part 把一条业务规则落成步骤，依次为评分、取舍与标记。各规则在同一份结果上接续执行。返回步骤与各项的文字表述。
@@ -1297,77 +1318,6 @@ func (c *structuredCompiler) nameOperands(rule engine.StructuredRule) {
 			c.names[o.key()] = m.Name
 		}
 	}
-}
-
-// trendSteps 是趋势规则的步骤：按维度与期间汇总，取上期值比较并标记，再按维度统计满足的期数后判断。返回步骤与结果字段。
-//
-// 「持续增长」指每一期都比上一期高：全部期间时要求增长期数等于期数减一且至少有两期；
-// 指定最近 N 期时只看最近的 N-1 次比较，要求全部为增长。
-func (c *structuredCompiler) trendSteps(rule engine.StructuredRule) ([]mcpProcessStep, []string) {
-	s, cond := rule.Subject, rule.Condition
-	rising := cond.Operator == engine.StructuredOpRising
-	word := map[bool]string{true: "增长", false: "下降"}[rising]
-	period := c.byID[cond.PeriodFieldID].Field
-	dims := c.dimensionNames(rule)
-
-	source := &structuredFrame{derived: map[string]string{}}
-	for _, col := range c.ds.Columns {
-		source.fields = append(source.fields, col.Field)
-	}
-	steps := c.scopeSteps(rule, source)
-	aggregate := c.step("aggregate")
-	aggregate.GroupBy = append(slices.Clone(dims), period)
-	pre, metrics := c.aggregateOperands(operands(s), source, c.operandAlias)
-	steps, aggregate.Metrics = append(steps, pre...), metrics
-	frame := &structuredFrame{fields: slices.Clone(aggregate.GroupBy), derived: map[string]string{}}
-	for _, m := range aggregate.Metrics {
-		frame.fields = append(frame.fields, m.Alias)
-	}
-	steps = append(steps, aggregate)
-	metric, derive := c.arithmetic(s, "", frame)
-	steps = append(steps, derive...)
-
-	previous, flag := frame.add("上期"+metric), frame.add(word+"标记")
-	lag := c.step("window")
-	lag.PartitionBy, lag.OrderBy = dims, []mcpDatasetOrder{{Field: period, Direction: "asc"}}
-	lag.Windows = []mcpWindowFunc{{Alias: previous, Fn: "lag", Field: metric, Offset: 1}}
-	mark := c.step("derive")
-	mark.Field = flag
-	mark.Cases = []mcpDeriveCase{{When: []mcpDatasetFilter{{Expr: "{" + metric + "} " + map[bool]string{true: ">", false: "<"}[rising] + " {" + previous + "}"}}, Value: 1}}
-	mark.Default = 0
-	steps = append(steps, lag, mark)
-
-	if cond.Periods > 0 {
-		recent := frame.add("倒序期次")
-		number := c.step("window")
-		number.PartitionBy, number.OrderBy = dims, []mcpDatasetOrder{{Field: period, Direction: "desc"}}
-		number.Windows = []mcpWindowFunc{{Alias: recent, Fn: "row_number"}}
-		latest := c.step("filter")
-		latest.Conditions, latest.Match = []mcpDatasetFilter{{Field: recent, Op: "lte", Value: cond.Periods - 1}}, "all"
-		steps = append(steps, number, latest)
-	}
-
-	counted, total := word+"期数", "比较期数"
-	if cond.Periods == 0 {
-		total = "期数"
-	}
-	summary := c.step("aggregate")
-	summary.GroupBy = dims
-	summary.Metrics = []mcpDatasetMetric{{Alias: total, Op: "count", Field: period}, {Alias: counted, Op: "sum", Field: flag}}
-	steps = append(steps, summary)
-	result := &structuredFrame{fields: append(slices.Clone(dims), total, counted), derived: map[string]string{}}
-
-	m := structuredMatch{hitMatch: "all", missMatch: "any"}
-	if cond.Periods > 0 {
-		need := cond.Periods - 1
-		m.hit = []mcpDatasetFilter{{Field: counted, Op: "gte", Value: need}}
-		m.miss = []mcpDatasetFilter{{Field: counted, Op: "lt", Value: need}}
-	} else {
-		m.hit = []mcpDatasetFilter{{Expr: "{" + counted + "} >= {" + total + "} - 1"}, {Field: total, Op: "gte", Value: 2}}
-		m.miss = []mcpDatasetFilter{{Expr: "{" + counted + "} < {" + total + "} - 1"}, {Field: total, Op: "lt", Value: 2}}
-	}
-	steps = append(steps, c.act(rule, m, result))
-	return steps, result.fields
 }
 
 // design 把映射结果转成加工设计：每套步骤一个 Recipe，交付的结果各列一项 Output，用途写明它落实的规则。
@@ -1667,11 +1617,15 @@ const structuredWritingNote = "本单元的规则由作者逐项点选配置，�
 	"设计思路要求、而加工结果中没有的内容，写明目前没有对应的规则，不自行补算。"
 
 // percentColumns 从加工步骤找出以百分数表示的列：占全部的比例，以及环比、同比。
-// 结果只存数值，表头须注明单位；两个指标相除得到的是小数，不在其中。
-func percentColumns(call json.RawMessage) map[string]bool {
+// 结果只存数值，表头须注明单位；两个指标相除得到的是小数，不在其中。found 累积各份结果中找到的列：
+// 最近一期的环比在辅助步骤中算好再带入结果，要连同辅助步骤一起查找。
+func percentColumns(call json.RawMessage, found map[string]bool) map[string]bool {
 	var args mcpProcessDatasetArgs
 	_ = json.Unmarshal(call, &args)
-	out := map[string]bool{}
+	out := found
+	if out == nil {
+		out = map[string]bool{}
+	}
 	for _, step := range args.Steps {
 		for _, w := range step.Windows {
 			if w.Fn == "share" {
@@ -1682,6 +1636,10 @@ func percentColumns(call json.RawMessage) map[string]bool {
 			for _, field := range step.Fields {
 				out[field+"_"+structuredTransformNames[step.Mode]] = true
 			}
+		}
+		// 原样改名的列仍是百分数。
+		if from, ok := strings.CutPrefix(step.Expr, "{"); ok && step.Op == "derive" && out[strings.TrimSuffix(from, "}")] {
+			out[step.Field] = true
 		}
 	}
 	return out
@@ -1711,6 +1669,10 @@ func (h *ruleConfigMCPHandler) structuredBrief(ctx context.Context) *topicConclu
 	report := &topicConclusionReport{Title: job.title, Method: "unit-analysis", Verification: &verification, bound: true}
 	h.attachChain(report)
 	section := job.inputs[0].Section
+	helperPercents := map[string]bool{}
+	for _, p := range h.processed {
+		percentColumns(p.Call, helperPercents)
+	}
 	for _, i := range finals {
 		d, p := outputs[i], processed[i]
 		name := recipeOf(p.Name)
@@ -1742,7 +1704,7 @@ func (h *ruleConfigMCPHandler) structuredBrief(ctx context.Context) *topicConclu
 		lead.Items = append(lead.Items, fmt.Sprintf("结果：按规则处理「%s」后，得到 %d %s，明细见下表。", source, d.Table.Total, grain))
 		d.Label = name
 		table := detailSection(d, renderSetsFor(opt, d.Dataset), style)
-		percents := percentColumns(p.Call)
+		percents := percentColumns(p.Call, helperPercents)
 		for j, title := range table.Columns {
 			if percents[title] {
 				table.Columns[j] = title + "（%）"

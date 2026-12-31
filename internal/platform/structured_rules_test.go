@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -211,8 +212,171 @@ func TestStructuredDropAndTags(t *testing.T) {
 	}
 }
 
-// TestStructuredTrend: 当「sum」「指标/指标」在「维度」下「持续增长」时「过滤」；早期的单句规则仍可读取。
+// trendOf 是一个趋势条件：指标按月份持续增长或下降，periods 为 0 时看全部期间。
+func trendOf(ref, op string, periods int) engine.StructuredTerm {
+	return engine.StructuredTerm{Ref: ref, Operator: op, PeriodFieldID: "month", Periods: periods}
+}
+
+// TestStructuredTrend: 持续增长、下降是指标的条件，可与其他条件组合，也可在一份结果中判断多个指标。
 func TestStructuredTrend(t *testing.T) {
+	build := func(edit func(*engine.StructuredRule)) engine.StructuredRule {
+		return analysisRule("r", func(r *engine.StructuredRule) {
+			r.Scope, r.Dimensions, r.Metrics = validOnly, []string{"region"}, []engine.StructuredMetric{salesTotal, costTotal}
+			edit(r)
+		})
+	}
+	keep := func(g engine.StructuredGroup) func(*engine.StructuredRule) {
+		return func(r *engine.StructuredRule) {
+			r.Filters = []engine.StructuredFilter{{StructuredGroup: g, Action: "keep"}}
+		}
+	}
+	// 华东销售额与成本都逐月增长；华北先升后降；华南只有一期。
+	out, _, mapped := runStructured(t, build(keep(when("", trendOf("metric:s", "rising", 0), term("metric:s", "gt", json.Number("1000"))))))
+	rows := out["按区域汇总结果"]
+	if got := column(rows, "区域"); !slices.Equal(got, []string{"华东"}) || column(rows, "销售额合计")[0] != "2100" || column(rows, "增长期数")[0] != "2" || column(rows, "期数")[0] != "3" {
+		t.Fatalf("rising and large = %v", rows)
+	}
+	if want := "仅看「状态」等于「有效」的数据；按「区域」统计「销售额」合计、「成本」合计；保留「销售额合计」按「月份」持续增长 且 「销售额合计」超过 1000 的结果"; mapped.Sentences["r"] != want {
+		t.Fatalf("sentence = %q", mapped.Sentences["r"])
+	}
+	// 两个指标的趋势用「或」相连：华东收入增长，华北最近两期成本下降（700→250）。
+	out, _, _ = runStructured(t, build(keep(when("any", trendOf("metric:s", "rising", 0), trendOf("metric:c", "falling", 2)))))
+	rows = out["按区域汇总结果"]
+	if got := column(rows, "区域"); len(got) != 2 || !slices.Contains(got, "华东") || !slices.Contains(got, "华北") {
+		t.Fatalf("either trend = %v", rows)
+	}
+	for _, f := range []string{"销售额合计增长期数", "成本合计下降期数"} {
+		if rows[0][f] == nil {
+			t.Fatalf("missing %s in %v", f, rows[0])
+		}
+	}
+	// 期间同时是维度：同一区域的各月得到相同的结论。
+	out, _, _ = runStructured(t, build(func(r *engine.StructuredRule) {
+		r.Dimensions, r.PeriodFieldID = []string{"region", "month"}, "month"
+		r.Tags = []engine.StructuredTag{{Label: "走势", Default: "否", Cases: []engine.StructuredCase{{StructuredGroup: when("", trendOf("metric:s", "rising", 0)), Value: "是"}}}}
+	}))
+	rows = out["按区域、月份汇总结果"]
+	if len(rows) != 7 {
+		t.Fatalf("rows by month = %v", rows)
+	}
+	for _, r := range rows {
+		if (r["区域"] == "华东") != (r["走势"] == "是") {
+			t.Fatalf("trend by month = %v", r)
+		}
+	}
+	// 没有维度时判断全部数据：各月合计 900、1500、1400，不是持续增长，最近两期下降。
+	out, _, mapped = runStructured(t, build(func(r *engine.StructuredRule) {
+		r.Dimensions = nil
+		r.Tags = []engine.StructuredTag{{Label: "走势", Default: "平稳", Cases: []engine.StructuredCase{
+			{StructuredGroup: when("", trendOf("metric:s", "rising", 0)), Value: "上升"}, {StructuredGroup: when("", trendOf("metric:s", "falling", 2)), Value: "回落"}}}}
+	}))
+	last := mapped.Recipes[len(mapped.Recipes)-1]
+	if rows = out[last.Name]; len(rows) != 1 || rows[0]["走势"] != "回落" || slices.Contains(last.Fields, structuredRelatedKey) || slices.Contains(last.Fields, "趋势成立") {
+		t.Fatalf("overall trend = %v %v", rows, last.Fields)
+	}
+}
+
+// TestStructuredMetricOptions: 期间不是维度时的环比取最近一期；占比与排名可限定范围；运算两侧可用不同的聚合方式；「介于」可直接用「或」相连。
+func TestStructuredMetricOptions(t *testing.T) {
+	mom := salesTotal
+	mom.ID, mom.Name, mom.Transform, mom.PeriodFieldID = "g", "增长", engine.StructuredTransformMoM, "month"
+	each := engine.StructuredMetric{ID: "e", Name: "单均", StructuredSubject: engine.StructuredSubject{Aggregation: "sum", FieldID: "sales", Operator: "/", RightFieldID: "month", RightAggregation: "count_distinct"}}
+	out, handler, mapped := runStructured(t, analysisRule("r", func(r *engine.StructuredRule) {
+		r.Scope, r.Dimensions, r.Metrics = validOnly, []string{"region"}, []engine.StructuredMetric{salesTotal, mom, each}
+		r.Tags = []engine.StructuredTag{{Label: "关注", Default: "否", Cases: []engine.StructuredCase{{Value: "是",
+			StructuredGroup: when("any", engine.StructuredTerm{Ref: "metric:g", Operator: "between", Value: json.Number("-70"), Upper: json.Number("-60")}, term("metric:e", "gte", json.Number("700")))}}}}
+	}))
+	got := map[string]string{}
+	for _, r := range out["按区域汇总结果"] {
+		v := func(f string) string { return fmt.Sprint(transportScalar(r[f])) }
+		got[v("区域")] = strings.Join([]string{v("增长_本期"), v("增长_上期"), v("增长_环比"), v("单均"), v("关注")}, " ")
+	}
+	// 华东 900 对 700；华北 300 对 800，下降 62.5%；华南没有上期。
+	want := map[string]string{"华东": "900 700 28.571429 700 是", "华北": "300 800 -62.5 500 是", "华南": "200 <nil> <nil> 200 否"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v\n%s", got, mapped.Sentences["r"])
+	}
+	percents := map[string]bool{}
+	for _, p := range handler.processed {
+		percentColumns(p.Call, percents)
+	}
+	if !percents["增长_环比"] || percents["增长_本期"] || !strings.Contains(mapped.Sentences["r"], "最近一期按「月份」的环比") {
+		t.Fatalf("percents = %v, sentence = %s", percents, mapped.Sentences["r"])
+	}
+	// 每个月的第 1 名：1 月与 3 月华东、2 月华北；占比在同一区域内合计为 100。
+	out, _, mapped = runStructured(t, analysisRule("r", func(r *engine.StructuredRule) {
+		share := salesTotal
+		share.ID, share.Transform, share.Within = "p", engine.StructuredTransformShare, "region"
+		r.Scope, r.Dimensions, r.Metrics = validOnly, []string{"region", "month"}, []engine.StructuredMetric{salesTotal, share}
+		r.Filters = []engine.StructuredFilter{{Action: "keep", StructuredGroup: when("", engine.StructuredTerm{Ref: "metric:s", Operator: "top", Value: 1, Within: "month"})}}
+		r.Sort = []engine.StructuredSort{{Ref: "month", Direction: "asc"}}
+	}))
+	rows := out["按区域、月份汇总结果"]
+	if !slices.Equal(column(rows, "区域"), []string{"华东", "华北", "华东"}) || !slices.Equal(column(rows, "销售额合计占同区域的比例"), []string{"23.81", "53.33", "42.86"}) || !strings.Contains(mapped.Sentences["r"], "在同一「月份」内") {
+		t.Fatalf("ranked = %v\n%s", rows, mapped.Sentences["r"])
+	}
+}
+
+// TestStructuredMetricOptionIssues: 期间与范围选得不对时指到对应的选项。
+func TestStructuredMetricOptionIssues(t *testing.T) {
+	metric := func(transform, period, within string) engine.StructuredMetric {
+		m := salesTotal
+		m.Transform, m.PeriodFieldID, m.Within = transform, period, within
+		return m
+	}
+	for name, c := range map[string]struct {
+		dims  []string
+		m     engine.StructuredMetric
+		field string
+	}{
+		"没有期间":    {[]string{"region"}, metric("mom", "", ""), "/metrics/0/periodFieldId"},
+		"累计缺少维度":  {[]string{"region"}, metric("cumulative", "month", ""), "/metrics/0/periodFieldId"},
+		"范围不是维度":  {[]string{"region"}, metric("share", "", "month"), "/metrics/0/within"},
+		"期间字段已移除": {[]string{"region"}, metric("mom", "gone", ""), "/metrics/0/periodFieldId"},
+	} {
+		plan := compileStructuredRules([]engine.StructuredRule{analysisRule("r", func(r *engine.StructuredRule) {
+			r.Dimensions, r.Metrics = c.dims, []engine.StructuredMetric{c.m}
+		})}, []structuredDataset{{ID: "orders", Name: "订单", Columns: structuredTestColumns}})
+		if len(plan.Issues) == 0 || plan.Issues[0].Field != "/config/structuredRules/0"+c.field {
+			t.Errorf("%s: %+v", name, plan.Issues)
+		}
+	}
+}
+
+// TestStructuredTrendIssues: 趋势条件用错位置或没有填完时指出原因，不进入链路。
+func TestStructuredTrendIssues(t *testing.T) {
+	for name, c := range map[string]struct {
+		want string
+		edit func(*engine.StructuredRule)
+	}{
+		"过滤明细": {"/scope/conditions/0/operator", func(r *engine.StructuredRule) {
+			scope := when("", trendOf("sales", "rising", 0))
+			r.Scope = &scope
+		}},
+		"维度": {"/filters/0/conditions/0/operator", func(r *engine.StructuredRule) { r.Filters[0].Conditions[0].Ref = "region" }},
+		"逐行": {"/filters/0/conditions/0/operator", func(r *engine.StructuredRule) {
+			r.Dimensions, r.Metrics = nil, []engine.StructuredMetric{{ID: "s", StructuredSubject: engine.StructuredSubject{FieldID: "sales", Operator: "-", RightFieldID: "cost"}}}
+		}},
+		"没有期间":  {"/filters/0/conditions/0/periodFieldId", func(r *engine.StructuredRule) { r.Filters[0].Conditions[0].PeriodFieldID = "" }},
+		"期间不存在": {"/filters/0/conditions/0/periodFieldId", func(r *engine.StructuredRule) { r.Filters[0].Conditions[0].PeriodFieldID = "gone" }},
+		"只有一期":  {"/filters/0/conditions/0/periods", func(r *engine.StructuredRule) { r.Filters[0].Conditions[0].Periods = 1 }},
+		"不是数值": {"/filters/0/conditions/0/operator", func(r *engine.StructuredRule) {
+			r.Metrics[0].Aggregation, r.Metrics[0].FieldID = "max", "status"
+		}},
+	} {
+		plan := compileStructuredRules([]engine.StructuredRule{analysisRule("r", func(r *engine.StructuredRule) {
+			r.Dimensions, r.Metrics = []string{"region"}, []engine.StructuredMetric{salesTotal}
+			r.Filters = []engine.StructuredFilter{{StructuredGroup: when("", trendOf("metric:s", "rising", 0)), Action: "keep"}}
+			c.edit(r)
+		})}, []structuredDataset{{ID: "orders", Name: "订单", Columns: structuredTestColumns}})
+		if len(plan.Issues) != 1 || plan.Issues[0].Field != "/config/structuredRules/0"+c.want || len(plan.Recipes) > 0 {
+			t.Errorf("%s: %+v", name, plan.Issues)
+		}
+	}
+}
+
+// TestStructuredLegacyRules: 早期的趋势规则与单句规则改写成指标的条件，判断结果不变。
+func TestStructuredLegacyRules(t *testing.T) {
 	trend := func(id string, subject engine.StructuredSubject, cond engine.StructuredCondition, action string) engine.StructuredRule {
 		return engine.StructuredRule{RuleID: id, Enabled: true, DatasetID: "orders", Kind: engine.StructuredKindTrend, Scope: validOnly,
 			Subject: subject, Dimensions: []string{"region"}, Condition: cond, Action: engine.StructuredAction{Type: action}}
@@ -220,22 +384,22 @@ func TestStructuredTrend(t *testing.T) {
 	sales := engine.StructuredSubject{Aggregation: "sum", FieldID: "sales"}
 	out, _, mapped := runStructured(t, trend("up", sales, engine.StructuredCondition{Operator: "rising", PeriodFieldID: "month"}, "drop"))
 	// 华东三个月逐月增长，被过滤；华北先升后降、华南只有一期，都不算持续增长。
-	if got := column(out["销售额合计按月份增长趋势"], "区域"); !slices.Equal(got, []string{"华北", "华南"}) {
+	if got := column(out["按区域汇总结果"], "区域"); !slices.Equal(got, []string{"华北", "华南"}) {
 		t.Fatalf("after dropping rising regions = %v (%v)", got, out)
 	}
-	if want := "仅看「状态」等于「有效」的数据；「销售额」合计在「区域」下按「月份」持续增长时过滤"; mapped.Sentences["up"] != want {
+	if want := "仅看「状态」等于「有效」的数据；按「区域」统计「销售额」合计；过滤掉「销售额合计」按「月份」持续增长的结果"; mapped.Sentences["up"] != want {
 		t.Fatalf("sentence = %q", mapped.Sentences["up"])
 	}
 	out, _, _ = runStructured(t, trend("up2", sales, engine.StructuredCondition{Operator: "rising", PeriodFieldID: "month", Periods: 2}, "keep"))
 	// 只看最近两期：华东 700→900 增长；华北 800→300 下降；华南不足两期。
-	if got := column(out["销售额合计按月份增长趋势"], "区域"); !slices.Equal(got, []string{"华东"}) {
+	if got := column(out["按区域汇总结果"], "区域"); !slices.Equal(got, []string{"华东"}) {
 		t.Fatalf("rising over the last two periods = %v", got)
 	}
 	ratio := engine.StructuredSubject{Aggregation: "sum", FieldID: "sales", Operator: "/", RightFieldID: "cost"}
-	out, _, mapped = runStructured(t, trend("margin", ratio, engine.StructuredCondition{Operator: "falling", PeriodFieldID: "month"}, "keep"))
+	out, _, _ = runStructured(t, trend("margin", ratio, engine.StructuredCondition{Operator: "falling", PeriodFieldID: "month"}, "keep"))
 	// 销售额/成本：华东 2.5→2.33→2.25 持续下降；华北 1.33→1.14→1.2 不是。
-	if got := column(out[mapped.Recipes[0].Name], "区域"); !slices.Equal(got, []string{"华东"}) {
-		t.Fatalf("%s = %v", mapped.Recipes[0].Name, got)
+	if got := column(out["按区域汇总结果"], "区域"); !slices.Equal(got, []string{"华东"}) {
+		t.Fatalf("falling margin = %v", got)
 	}
 	// 早期的单句规则：对象、条件与动作改写成一个指标与一次取舍。
 	legacy := engine.StructuredRule{RuleID: "old", Enabled: true, DatasetID: "orders", Subject: sales, Dimensions: []string{"region"},
@@ -283,7 +447,7 @@ func TestStructuredIssues(t *testing.T) {
 	}
 	want := []string{"/config/structuredRules/0/metrics/0/fieldId", "/config/structuredRules/1/metrics/0/aggregation",
 		"/config/structuredRules/2/filters/0/conditions/0/value", "/config/structuredRules/3/filters/0/conditions/0/ref",
-		"/config/structuredRules/4/metrics/0/transform", "/config/structuredRules/5/metrics"}
+		"/config/structuredRules/4/metrics/0/periodFieldId", "/config/structuredRules/5/metrics"}
 	if !slices.Equal(fields, want) {
 		t.Fatalf("issue fields = %v", fields)
 	}
@@ -293,6 +457,17 @@ func TestStructuredIssues(t *testing.T) {
 	drafts := structuredDraftRules(rules, plan)
 	if len(drafts) != len(rules) || drafts[0].Enabled || !drafts[6].Enabled || drafts[6].Instruction != "保留「销售额」超过 1 的结果" {
 		t.Fatalf("drafts = %+v", drafts)
+	}
+	// 没有映射成功的规则草稿内容为空，只由规则本身的问题说明原因，不提示作者填写看不到的规则指令。
+	draft := engine.Config{RuleMode: engine.RuleModeStructured, DataScope: engine.Scope{TableID: "t"}, StructuredRules: rules, AgentLogicRules: drafts}
+	for _, structured := range []bool{true, false} {
+		if !structured {
+			draft.RuleMode = ""
+		}
+		asked := slices.ContainsFunc(engine.AgentConfigIssues(draft), func(i engine.Issue) bool { return strings.HasSuffix(i.Field, "/instruction") })
+		if asked == structured {
+			t.Fatalf("structured=%v, instruction asked=%v", structured, asked)
+		}
 	}
 	cfg := engine.Config{RuleMode: engine.RuleModeStructured, DataScope: engine.Scope{TableID: "t"}, StructuredRules: []engine.StructuredRule{rules[6], rules[6]}}
 	if issues := cfg.StructuredRuleIssues(); len(issues) == 0 {
@@ -312,7 +487,7 @@ func TestStructuredBrief(t *testing.T) {
 			r.Filters = []engine.StructuredFilter{{StructuredGroup: when("", term("metric:s", "gt", json.Number("99999"))), Action: "keep"}}
 		}))
 	call := json.RawMessage(`{"steps":[{"op":"window","windows":[{"alias":"销售额合计占全部的比例","fn":"share","field":"销售额合计"},{"alias":"名次","fn":"rank"}]},{"op":"compare_period","mode":"mom","fields":["销售额合计"]}]}`)
-	if got := percentColumns(call); len(got) != 2 || !got["销售额合计占全部的比例"] || !got["销售额合计_环比"] || !shareField.MatchString("销售额合计占全部的比例") || !shareField.MatchString("销售额合计占同期全部的比例") {
+	if got := percentColumns(call, nil); len(got) != 2 || !got["销售额合计占全部的比例"] || !got["销售额合计_环比"] || !shareField.MatchString("销售额合计占全部的比例") || !shareField.MatchString("销售额合计占同期全部的比例") {
 		t.Fatalf("percent columns = %v", got)
 	}
 	handler.job.inputs[0].Section = "unit"

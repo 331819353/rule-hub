@@ -74,7 +74,9 @@ type StructuredSubject struct {
 	Operator     string           `json:"operator,omitempty"`
 	RightFieldID string           `json:"rightFieldId,omitempty"`
 	RightWhere   *StructuredGroup `json:"rightWhere,omitempty"`
-	RightValue   any              `json:"rightValue,omitempty"`
+	// RightAggregation 是第二个字段的聚合方式，为空时与第一个相同，例如 客单价 = 销售额合计 ÷ 订单号去重计数。
+	RightAggregation string `json:"rightAggregation,omitempty"`
+	RightValue       any    `json:"rightValue,omitempty"`
 }
 
 // numberPattern 是固定数值的写法：可带负号与小数，不接受科学计数法与千分位。
@@ -89,6 +91,14 @@ func (s StructuredSubject) Constant() (text string, ok bool) {
 	return text, numberPattern.MatchString(text)
 }
 
+// RightAgg 是第二个字段实际使用的聚合方式。
+func (s StructuredSubject) RightAgg() string {
+	if s.RightAggregation != "" {
+		return s.RightAggregation
+	}
+	return s.Aggregation
+}
+
 // metricRefs 列出运算两侧引用的其他指标标识。
 func (s StructuredSubject) metricRefs() []string {
 	var out []string
@@ -100,9 +110,7 @@ func (s StructuredSubject) metricRefs() []string {
 	return out
 }
 
-// StructuredCondition 是规则的条件。Value 为比较值（in、not_in 时为数组，top、bottom 时为名次数）；
-// Upper 仅用于 between 的上限；PeriodFieldID 与 Periods 仅用于 rising、falling：按该期间字段排序，
-// Periods 大于 0 时只看最近的这么多期，否则要求全部期间都满足。
+// StructuredCondition 是早期单句规则与趋势规则的条件，各项含义同 StructuredTerm；读取时改写为条件（见 Normalized）。
 type StructuredCondition struct {
 	Operator      string `json:"operator"`
 	Value         any    `json:"value,omitempty"`
@@ -117,8 +125,9 @@ type StructuredAction struct {
 	Label string `json:"label,omitempty"`
 }
 
-// 规则的类型。分析规则由若干子句组成，产出一份结果；趋势规则判断指标按期间是否持续增长或下降。
-// 没有写明类型的是早期的单句规则，读取时按内容归入这两类（见 Normalized）。
+// 规则的类型。规则都是分析规则：由若干子句组成，产出一份结果。
+// trend 是早期的趋势规则，整个数据集只判断一个指标是否持续增长或下降；没有写明类型的是更早的单句规则。
+// 两者读取时都改写成等价的分析规则（见 Normalized），不再单独执行。
 const (
 	StructuredKindAnalysis = "analysis"
 	StructuredKindTrend    = "trend"
@@ -203,6 +212,9 @@ type StructuredBase struct {
 // StructuredTerm 是一个条件：Ref 指向字段或指标，Operator 为比较、取值或排名，Value 与 Upper 的含义同 StructuredCondition。
 // Base 不为空时与动态基准比较，不使用 Value。Operator 为 within 时 Value 是相对时间范围，Count 是「最近 N 天、N 个月」的 N，
 // Format 是字段中日期的写法。
+//
+// Operator 为 rising、falling 时判断一个汇总指标是否持续增长、持续下降：按 PeriodFieldID 排列先后，逐期与上一期比较，
+// Periods 大于 0 时只看最近的这么多期，否则要求全部期间都满足。判断的是期间以外各维度确定的对象，期间字段不需要是规则的维度。
 type StructuredTerm struct {
 	Ref      string          `json:"ref"`
 	Operator string          `json:"operator"`
@@ -211,6 +223,11 @@ type StructuredTerm struct {
 	Base     *StructuredBase `json:"base,omitempty"`
 	Count    int             `json:"count,omitempty"`
 	Format   string          `json:"format,omitempty"`
+	// Within 仅用于 top、bottom：不为空时只与该字段取值相同的结果比较名次，如每个大区的前 3 名。
+	Within string `json:"within,omitempty"`
+	// PeriodFieldID 与 Periods 仅用于 rising、falling。
+	PeriodFieldID string `json:"periodFieldId,omitempty"`
+	Periods       int    `json:"periods,omitempty"`
 	// Group 不为空时这一项是括号：括号内的条件先按自己的「且」「或」得出结果，再与外层条件组合；其余各项不使用。
 	Group *StructuredGroup `json:"group,omitempty"`
 }
@@ -243,6 +260,26 @@ type StructuredMetric struct {
 	Name string `json:"name,omitempty"`
 	StructuredSubject
 	Transform string `json:"transform,omitempty"`
+	// PeriodFieldID 是累计、环比与同比所按的期间，为空时用规则的期间。期间不是维度时，环比与同比取全部数据中最近一期与它的上期（同期）比较。
+	PeriodFieldID string `json:"periodFieldId,omitempty"`
+	// Within 仅用于占比与排名：不为空时只在该字段取值相同的结果中比较，如占本大区的比例。
+	Within string `json:"within,omitempty"`
+}
+
+// periodTransform 判断变换是否需要期间。
+func (m StructuredMetric) periodTransform() bool {
+	return m.Transform == StructuredTransformCumulative || m.Transform == StructuredTransformMoM || m.Transform == StructuredTransformYoY
+}
+
+// TransformPeriod 返回指标的变换所按的期间字段；变换不需要期间时为空。
+func (r StructuredRule) TransformPeriod(m StructuredMetric) string {
+	switch {
+	case !m.periodTransform():
+		return ""
+	case m.PeriodFieldID != "":
+		return m.PeriodFieldID
+	}
+	return r.PeriodFieldID
 }
 
 // StructuredFilter 是对结果的一次取舍：保留或过滤满足条件组的行，多个取舍按顺序执行。
@@ -332,7 +369,7 @@ func (r StructuredRule) ActiveParts() []PlacedPart {
 //	Parts       业务规则：每条各自按评分、取舍、标记的顺序执行，见 StructuredPart
 //	Sort、Limit 排序与取前几行
 //
-// 趋势规则（Kind 为 trend）使用 Subject、Dimensions、Condition 与 Action，也可带 Scope。
+// 早期的单句规则与趋势规则使用 Subject、Dimensions、Condition 与 Action，也可带 Scope，读取时改写为以上子句。
 type StructuredRule struct {
 	RuleID    string `json:"ruleId"`
 	Enabled   bool   `json:"enabled"`
@@ -374,26 +411,24 @@ type StructuredOutput struct {
 // StructuredColumnRef 是引用新增列（标记、得分、基准等）时的前缀，后接列名。
 const StructuredColumnRef = "column:"
 
-// Normalized 返回按类型整理后的规则：早期的单句规则中，趋势判断归为趋势规则，其余改写成等价的分析规则
-// （对象成为一个指标，条件与动作成为一次取舍或一列标记）。
+// Normalized 把早期的单句规则与趋势规则改写成等价的分析规则：对象成为一个指标，条件与动作成为一次取舍或一列标记，
+// 持续增长、持续下降成为该指标的条件。已经是分析规则的原样返回。
 func (r StructuredRule) Normalized() StructuredRule {
 	switch {
-	case r.Kind != "":
+	case r.Kind != "" && r.Kind != StructuredKindTrend:
 		return r
-	case r.Subject.FieldID == "":
+	case r.Kind == "" && r.Subject.FieldID == "":
 		r.Kind = StructuredKindAnalysis
-		return r
-	case r.Condition.Trend():
-		r.Kind = StructuredKindTrend
 		return r
 	}
 	r.Kind = StructuredKindAnalysis
 	ref := r.Subject.FieldID
-	if r.Subject.Aggregation != StructuredAggNone || r.Subject.Operator != "" {
+	if r.Subject.Aggregation != StructuredAggNone || r.Subject.Operator != "" || r.Condition.Trend() {
 		r.Metrics = []StructuredMetric{{ID: "m1", StructuredSubject: r.Subject}}
 		ref = StructuredMetricRef + "m1"
 	}
-	group := StructuredGroup{Conditions: []StructuredTerm{{Ref: ref, Operator: r.Condition.Operator, Value: r.Condition.Value, Upper: r.Condition.Upper}}}
+	group := StructuredGroup{Conditions: []StructuredTerm{{Ref: ref, Operator: r.Condition.Operator, Value: r.Condition.Value, Upper: r.Condition.Upper,
+		PeriodFieldID: r.Condition.PeriodFieldID, Periods: r.Condition.Periods}}}
 	if r.Action.Type == StructuredActionTag {
 		r.Tags = []StructuredTag{{Label: r.Action.Label, Cases: []StructuredCase{{StructuredGroup: group, Value: "是"}}, Default: "否"}}
 	} else {
@@ -444,6 +479,22 @@ func (r StructuredRule) MetricOrder() (order []int, ok bool) {
 	return order, true
 }
 
+// MetricClosure 列出计算指标 id 所需的全部指标（含它自己），保持作者的先后。
+func (r StructuredRule) MetricClosure(id string) []StructuredMetric {
+	need := map[string]bool{}
+	var visit func(id string)
+	visit = func(id string) {
+		if m, ok := r.Metric(id); ok && !need[id] {
+			need[id] = true
+			for _, ref := range m.metricRefs() {
+				visit(ref)
+			}
+		}
+	}
+	visit(id)
+	return slices.DeleteFunc(slices.Clone(r.Metrics), func(m StructuredMetric) bool { return !need[m.ID] })
+}
+
 // Structured 判断分析单元是否以结构化方式配置规则。
 func (cfg Config) Structured() bool { return cfg.RuleMode == RuleModeStructured }
 
@@ -457,8 +508,8 @@ func (c StructuredCondition) Ranked() bool {
 	return c.Operator == StructuredOpTop || c.Operator == StructuredOpBottom
 }
 
-// Aggregated 判断规则是否先汇总再判断：选择了聚合方式即为汇总规则，否则逐行判断。
-func (r StructuredRule) Aggregated() bool { return r.Subject.Aggregation != StructuredAggNone }
+// Trend 判断条件是否为按期间的趋势判断。
+func (t StructuredTerm) Trend() bool { return StructuredCondition{Operator: t.Operator}.Trend() }
 
 var (
 	structuredAggregations = []string{StructuredAggNone, StructuredAggSum, StructuredAggAvg, StructuredAggMax, StructuredAggMin, StructuredAggCount, StructuredAggCountDistinct}
@@ -566,14 +617,13 @@ func (r StructuredRule) Problems() []Issue {
 				fail(at+"/value", "比较值不能整段写在花括号 {} 中，请去掉花括号")
 			}
 			switch {
-			case !slices.Contains(structuredOperators, t.Operator) || c.Trend():
+			case !slices.Contains(structuredOperators, t.Operator):
 				fail(at+"/operator", "请选择条件")
+			case c.Trend():
+				r.trendProblems(t, at, ranked, fail)
 			case t.Operator == StructuredOpWithin:
 				if problem := relativeTimeProblem(t); problem != "" {
 					fail(at+"/value", problem)
-				}
-				if g.Match == "any" && len(g.Conditions) > 1 {
-					fail(at+"/operator", "用「或」相连时不能直接使用相对时间，请点「＋ 括号」把它单独放进括号")
 				}
 			case t.Base != nil:
 				r.baseProblems(t, at, ranked, fail)
@@ -584,6 +634,9 @@ func (r StructuredRule) Problems() []Issue {
 				if !ranked {
 					fail(at+"/operator", "过滤条件不能使用排名，请改为添加阈值规则")
 				}
+				if t.Within != "" && r.Grouped() && !slices.Contains(r.Dimensions, t.Within) {
+					fail(at+"/within", "排名的范围须是维度之一")
+				}
 			case t.Operator == StructuredOpIsNull || t.Operator == StructuredOpIsNotNull:
 			case t.Operator == StructuredOpIn || t.Operator == StructuredOpNotIn:
 				if list, ok := t.Value.([]any); !ok || len(list) == 0 {
@@ -592,9 +645,6 @@ func (r StructuredRule) Problems() []Issue {
 			case t.Operator == StructuredOpBetween:
 				if blankValue(t.Value) || blankValue(t.Upper) {
 					fail(at+"/value", "请填写区间的下限与上限")
-				}
-				if g.Match == "any" && len(g.Conditions) > 1 {
-					fail(at+"/operator", "用「或」相连时不能直接使用「介于」，请点「＋ 括号」把它单独放进括号")
 				}
 			default:
 				if blankValue(t.Value) {
@@ -641,74 +691,45 @@ func (r StructuredRule) Problems() []Issue {
 		outputs[o.Ref] = true
 	}
 	r.relatedProblems(fail)
-	if r.Kind == StructuredKindAnalysis {
-		r.analysisProblems(fail, group, scores)
-		for i, m := range r.Metrics {
-			wheres(fmt.Sprintf("/metrics/%d", i), m.StructuredSubject)
-		}
-		return out
-	}
-	if r.Kind != StructuredKindTrend {
+	if r.Kind != StructuredKindAnalysis {
 		fail("/kind", "规则类型无效")
 		return out
 	}
-	s, c := r.Subject, r.Condition
-	wheres("/subject", s)
-	if !slices.Contains(structuredAggregations, s.Aggregation) {
-		fail("/subject/aggregation", "聚合方式无效")
-	}
-	if s.FieldID == "" {
-		fail("/subject/fieldId", "请选择指标或属性")
-	}
-	if !slices.Contains(structuredArithmetic, s.Operator) {
-		fail("/subject/operator", "运算符只能是加、减、乘、除")
-	}
-	if (s.Operator == "") != (s.RightFieldID == "") {
-		fail("/subject/rightFieldId", "两个指标运算时须同时选择运算符与第二个指标")
-	}
-	if len(r.Dimensions) > 0 && !r.Aggregated() {
-		fail("/subject/aggregation", "在维度下判断时须选择聚合方式（如合计、平均值）")
-	}
-	if !slices.Contains(structuredOperators, c.Operator) {
-		fail("/condition/operator", "请选择条件")
-	}
-	switch {
-	case c.Trend():
-		if !r.Aggregated() {
-			fail("/subject/aggregation", "判断持续增长或下降时须选择聚合方式")
-		}
-		if c.PeriodFieldID == "" || slices.Contains(r.Dimensions, c.PeriodFieldID) {
-			fail("/condition/periodFieldId", "请选择用于排列先后的期间字段，且不能与维度相同")
-		}
-		if c.Periods != 0 && c.Periods < 2 {
-			fail("/condition/periods", "连续期数至少为 2")
-		}
-	case c.Ranked():
-		if n, ok := wholeNumber(c.Value); !ok || n < 1 {
-			fail("/condition/value", "名次须为不小于 1 的整数")
-		}
-	case c.Operator == StructuredOpIsNull || c.Operator == StructuredOpIsNotNull:
-	case c.Operator == StructuredOpIn || c.Operator == StructuredOpNotIn:
-		if list, ok := c.Value.([]any); !ok || len(list) == 0 {
-			fail("/condition/value", "请至少填写一个取值")
-		}
-	case c.Operator == StructuredOpBetween:
-		if blankValue(c.Value) || blankValue(c.Upper) {
-			fail("/condition/value", "请填写区间的下限与上限")
-		}
-	default:
-		if blankValue(c.Value) {
-			fail("/condition/value", "请填写比较值")
-		}
-	}
-	if !slices.Contains(structuredActions, r.Action.Type) {
-		fail("/action/type", "请选择动作")
-	}
-	if label := r.Action.Label; r.Action.Type == StructuredActionTag &&
-		(strings.TrimSpace(label) == "" || label != strings.TrimSpace(label) || strings.HasPrefix(label, "_") || strings.ContainsAny(label, "{}[]@") || len([]rune(label)) > 20) {
-		fail("/action/label", "请填写标记列的名称：最多 20 个字符，不以下划线开头，不含 {}[]@")
+	r.analysisProblems(fail, group, scores)
+	for i, m := range r.Metrics {
+		wheres(fmt.Sprintf("/metrics/%d", i), m.StructuredSubject)
 	}
 	return out
+}
+
+// trendProblems 检查「持续增长」「持续下降」：只能判断汇总后的指标，并须指定按哪个期间字段排列先后。
+// ranked 为真表示在结果上判断；过滤与统计条件逐行判断明细，没有可比较的前后期。
+func (r StructuredRule) trendProblems(t StructuredTerm, at string, ranked bool, fail func(path, message string)) {
+	id, metric := strings.CutPrefix(t.Ref, StructuredMetricRef)
+	switch {
+	case !ranked:
+		fail(at+"/operator", "过滤条件逐行判断明细，不能使用持续增长或持续下降，请在业务规则中按指标判断")
+		return
+	case !metric && t.Ref != "" || !r.Grouped():
+		fail(at+"/operator", "持续增长或持续下降只能判断汇总后的指标：请选择「汇总后判断」，再选取一个指标")
+		return
+	}
+	if t.PeriodFieldID == "" {
+		fail(at+"/periodFieldId", "请选择按哪个期间字段判断持续增长或下降")
+	}
+	if t.Periods != 0 && t.Periods < 2 {
+		fail(at+"/periods", "最近期数至少为 2")
+	}
+	// 占比、累计等变换随期间而变：趋势须按同一个期间判断，否则两处的数值不是同一个含义。
+	if t.PeriodFieldID != "" && slices.ContainsFunc(r.MetricClosure(id), func(m StructuredMetric) bool {
+		period := r.TransformPeriod(m)
+		if m.Transform != "" && period == "" {
+			period = r.PeriodFieldID
+		}
+		return period != "" && period != t.PeriodFieldID
+	}) {
+		fail(at+"/periodFieldId", "这个指标的占比、排名、累计、环比或同比按另一个期间计算，判断趋势时须选择同一个期间")
+	}
 }
 
 // References 列出规则引用的全部字段（不含指标引用），供检查关联数据集与收集需要带入的字段使用。
@@ -725,6 +746,8 @@ func (r StructuredRule) References() []string {
 		}
 		for _, t := range g.Terms() {
 			add(t.Ref)
+			add(t.PeriodFieldID)
+			add(t.Within)
 			if t.Base != nil {
 				add(t.Base.Ref)
 				add(t.Base.Within)
@@ -741,10 +764,10 @@ func (r StructuredRule) References() []string {
 		add(id)
 	}
 	group(r.Scope)
-	subject(r.Subject)
-	add(r.Condition.PeriodFieldID)
 	for _, m := range r.Metrics {
 		subject(m.StructuredSubject)
+		add(m.PeriodFieldID)
+		add(m.Within)
 	}
 	for _, part := range r.ActiveParts() {
 		for _, f := range part.Filters {
@@ -774,10 +797,6 @@ func (r StructuredRule) References() []string {
 
 // relatedProblems 检查关联数据集：不重复、与主数据集不同、对应字段齐全，且引用的关联字段所属的数据集已经关联。
 func (r StructuredRule) relatedProblems(fail func(path, message string)) {
-	if len(r.Related) > 0 && r.Kind == StructuredKindTrend {
-		fail("/related", "趋势判断暂不支持关联数据集，请改用统计分析")
-		return
-	}
 	known := map[string]bool{}
 	for i, related := range r.Related {
 		at := fmt.Sprintf("/related/%d", i)
@@ -891,8 +910,26 @@ func (r StructuredRule) analysisProblems(fail func(path, message string), group 
 		if !grouped && m.Operator == "" && m.Transform == "" {
 			fail(at+"/operator", "不汇总时指标须是两个字段的运算，或带有占比、排名等变换")
 		}
-		if (m.Transform == StructuredTransformCumulative || m.Transform == StructuredTransformMoM || m.Transform == StructuredTransformYoY) && r.PeriodFieldID == "" {
-			fail(at+"/transform", "累计、环比与同比需要先把一个维度指定为期间")
+		if grouped && !slices.Contains(structuredAggregations, m.RightAggregation) || !grouped && m.RightAggregation != "" {
+			fail(at+"/rightAggregation", "第二个字段的聚合方式无效")
+		}
+		if m.periodTransform() {
+			switch period := r.TransformPeriod(m); {
+			case !grouped:
+				fail(at+"/transform", "累计、环比与同比只能用于汇总后的指标，请选择「汇总后判断」")
+			case period == "":
+				fail(at+"/periodFieldId", "请选择累计、环比或同比按哪个期间字段计算")
+			case m.Transform == StructuredTransformCumulative && !slices.Contains(r.Dimensions, period):
+				fail(at+"/periodFieldId", "累计是逐期累加的，请把期间字段加入对象")
+			case slices.ContainsFunc(r.MetricClosure(m.ID), func(other StructuredMetric) bool {
+				by := r.TransformPeriod(other)
+				return by != "" && by != period
+			}):
+				fail(at+"/periodFieldId", "这个指标引用的指标按另一个期间计算累计、环比或同比，请选择同一个期间")
+			}
+		}
+		if (m.Transform == StructuredTransformShare || m.Transform == StructuredTransformRank) && m.Within != "" && grouped && !slices.Contains(r.Dimensions, m.Within) {
+			fail(at+"/within", "占比与排名的范围须是维度之一")
 		}
 		if structuredLabelProblem(m.Name) {
 			fail(at+"/name", "指标名称最多 20 个字符，不以下划线开头，不含 {}[]@·")

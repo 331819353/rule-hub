@@ -102,17 +102,22 @@ func (g *oracleGen) numeric(ref string) bool {
 	return slices.Contains([]string{"sales", "cost", "qty", "rel:goals:goal"}, ref) || strings.HasPrefix(ref, engine.StructuredScorePrefix)
 }
 
-// term 生成一个条件。refs 是可以引用的对象，result 表示在结果上判断（可用排名与统计基准），lone 表示条件之间不是「或」。
-func (g *oracleGen) term(refs []string, result, lone bool) engine.StructuredTerm {
+// term 生成一个条件。refs 是可以引用的对象，result 表示在结果上判断（可用排名与统计基准）。
+func (g *oracleGen) term(refs []string, result bool) engine.StructuredTerm {
 	t := engine.StructuredTerm{Ref: pick(g.Rand, refs...)}
+	if id, metric := strings.CutPrefix(t.Ref, engine.StructuredMetricRef); metric && result && g.grouped && g.numeric(t.Ref) && g.Intn(5) == 0 {
+		t.Operator, t.PeriodFieldID, t.Periods = pick(g.Rand, "rising", "falling"), "month", pick(g.Rand, 0, 0, 2, 3)
+		// 带变换的指标与关联数据集的指标只能按月份判断，其余也可以按日期。
+		if closure := (engine.StructuredRule{Metrics: g.metrics}).MetricClosure(id); !g.goals && g.Intn(3) == 0 && !slices.ContainsFunc(closure, func(m engine.StructuredMetric) bool { return m.Transform != "" }) {
+			t.PeriodFieldID = "day"
+		}
+		return t
+	}
 	number := func() any {
 		return json.Number(pick(g.Rand, "0", "1", "2", "50", "100", "100.5", "-20", "300", "1200"))
 	}
 	if g.numeric(t.Ref) {
-		ops := []string{"gt", "gte", "lt", "lte", "eq", "ne", "in", "not_in", "is_null", "is_not_null"}
-		if lone {
-			ops = append(ops, "between", "between")
-		}
+		ops := []string{"gt", "gte", "lt", "lte", "eq", "ne", "in", "not_in", "is_null", "is_not_null", "between", "between"}
 		if result {
 			ops = append(ops, "top", "top", "bottom", "bottom")
 		}
@@ -120,6 +125,15 @@ func (g *oracleGen) term(refs []string, result, lone bool) engine.StructuredTerm
 		case "is_null", "is_not_null":
 		case "top", "bottom":
 			t.Value = 1 + g.Intn(4)
+			// 可以只在某个维度取值相同的结果中排名；逐行判断时可以选任意字段。
+			if among := g.dims; g.Intn(2) == 0 {
+				if !g.grouped {
+					among = []string{"region", "month"}
+				}
+				if len(among) > 0 {
+					t.Within = pick(g.Rand, among...)
+				}
+			}
 		case "between":
 			t.Value, t.Upper = json.Number(pick(g.Rand, "-20", "0", "50")), json.Number(pick(g.Rand, "50", "300", "2000"))
 		case "in", "not_in":
@@ -165,7 +179,7 @@ func (g *oracleGen) term(refs []string, result, lone bool) engine.StructuredTerm
 	if field == "day" {
 		ops = []string{"eq", "ne", "gt", "gte", "lt", "lte", "is_null"}
 	}
-	if field == "month" && lone && t.Ref == field {
+	if field == "month" && t.Ref == field {
 		ops = append(ops, "within", "within")
 	}
 	switch t.Operator = pick(g.Rand, ops...); t.Operator {
@@ -195,7 +209,7 @@ func (g *oracleGen) group(refs []string, result bool, depth int) engine.Structur
 			out.Conditions = append(out.Conditions, engine.StructuredTerm{Group: &inner})
 			continue
 		}
-		out.Conditions = append(out.Conditions, g.term(refs, result, match != "any"))
+		out.Conditions = append(out.Conditions, g.term(refs, result))
 	}
 	return out
 }
@@ -331,6 +345,9 @@ func (g *oracleGen) metric(i int, rows []string) {
 			for m.RightFieldID = m.FieldID; m.RightFieldID == m.FieldID; {
 				m.RightFieldID, m.RightWhere = operand()
 			}
+			if g.grouped && !strings.HasPrefix(m.RightFieldID, engine.StructuredMetricRef) && g.Intn(3) == 0 {
+				m.RightAggregation = pick(g.Rand, "sum", "avg", "max", "count", "count_distinct")
+			}
 		}
 	}
 	g.metrics = append(g.metrics, m)
@@ -338,8 +355,21 @@ func (g *oracleGen) metric(i int, rows []string) {
 		choices := []string{"share", "rank"}
 		if g.period != "" {
 			choices = append(choices, "cumulative", "mom", "yoy")
+		} else if g.grouped {
+			choices = append(choices, "mom", "yoy")
 		}
-		g.metrics[len(g.metrics)-1].Transform = pick(g.Rand, choices...)
+		last := &g.metrics[len(g.metrics)-1]
+		last.Transform = pick(g.Rand, choices...)
+		switch {
+		case (last.Transform == "mom" || last.Transform == "yoy") && g.period == "":
+			// 期间可以不是维度，此时取最近一期。
+			last.PeriodFieldID = "month"
+		case last.Transform != "share" && last.Transform != "rank" || g.Intn(2) == 0:
+		case !g.grouped:
+			last.Within = pick(g.Rand, "region", "month")
+		case len(g.dims) > 0:
+			last.Within = pick(g.Rand, g.dims...)
+		}
 	}
 }
 
@@ -351,6 +381,36 @@ type oracleRun struct {
 	rows   []oracleRow
 	// base 是已算好的统计基准，键为条件的引用、种类与范围。
 	base map[string]map[int]oracleValue
+	// trends 是各趋势条件的结论，键为条件与行号。
+	trends map[string]bool
+}
+
+// trend 独立判断一个趋势条件：按对象与期间重算整条规则的指标，再逐个对象看相邻两期。
+func (o *oracleRun) trend(t engine.StructuredTerm) {
+	objects := slices.DeleteFunc(slices.Clone(o.rule.Dimensions), func(id string) bool { return id == t.PeriodFieldID })
+	inner := &oracleRun{goals: o.goals, rule: engine.StructuredRule{Scope: o.rule.Scope, Metrics: o.rule.Metrics, PeriodFieldID: t.PeriodFieldID, Dimensions: append(slices.Clone(objects), t.PeriodFieldID)}}
+	for _, r := range o.orders {
+		if !blankOracle(r[t.PeriodFieldID]) {
+			inner.orders = append(inner.orders, r)
+		}
+	}
+	series := map[string][]oracleRow{}
+	for _, r := range inner.run() {
+		series[partKey(r, objects)] = append(series[partKey(r, objects)], r)
+	}
+	for i, r := range o.rows {
+		list := series[partKey(r, objects)]
+		slices.SortFunc(list, func(a, b oracleRow) int { return order(a[t.PeriodFieldID], b[t.PeriodFieldID]) })
+		hit := len(list) >= max(2, t.Periods)
+		if hit && t.Periods > 0 {
+			list = list[len(list)-t.Periods:]
+		}
+		for j := 1; j < len(list) && hit; j++ {
+			a, b := list[j-1][t.Ref], list[j][t.Ref]
+			hit = a != nil && b != nil && (t.Operator == "rising" && order(b, a) > 0 || t.Operator == "falling" && order(b, a) < 0)
+		}
+		o.trends[trendKey(t)+strconv.Itoa(i)] = hit
+	}
 }
 
 // oracleValueOf 把 JSON 取值换成计算用的取值。
@@ -413,6 +473,9 @@ func (o *oracleRun) holds(rows []oracleRow, i int, t engine.StructuredTerm) bool
 	if t.Group != nil {
 		return o.match(rows, i, *t.Group)
 	}
+	if t.Trend() {
+		return o.trends[trendKey(t)+rows[i]["#"].(*big.Rat).Num().String()]
+	}
 	v := rows[i][t.Ref]
 	compare := func(op string, w oracleValue) bool {
 		switch op {
@@ -454,9 +517,17 @@ func (o *oracleRun) holds(rows []oracleRow, i int, t engine.StructuredTerm) bool
 		if v == nil {
 			return false
 		}
-		// 名次是比它更靠前的个数加一，空值不占名次。
-		rank := 1
+		// 名次是比它更靠前的个数加一，空值不占名次；限定了范围时只与同一范围（及同一期间）的结果比较。
+		rank, among := 1, []string{}
+		if t.Within != "" {
+			if among = append(among, t.Within); o.rule.PeriodFieldID != "" {
+				among = append(among, o.rule.PeriodFieldID)
+			}
+		}
 		for _, r := range rows {
+			if partKey(r, among) != partKey(rows[i], among) {
+				continue
+			}
 			if w := r[t.Ref]; w != nil && (t.Operator == "top" && order(w, v) > 0 || t.Operator == "bottom" && order(w, v) < 0) {
 				rank++
 			}
@@ -574,13 +645,43 @@ func partKey(r oracleRow, fields []string) string {
 	return strings.Join(parts, "|")
 }
 
-// transform 在算出的指标上求占比、排名、累计、环比或同比，改写该列。
-func (o *oracleRun) transform(ref, kind string) {
+// latest 独立计算期间不是维度时的环比与同比：按对象与期间重算整条规则，只取有数据的最近一期。
+func (o *oracleRun) latest(k int) {
+	m := o.rule.Metrics[k]
+	ref, period := engine.StructuredMetricRef+m.ID, m.PeriodFieldID
+	inner := &oracleRun{goals: o.goals, rule: engine.StructuredRule{Scope: o.rule.Scope, PeriodFieldID: period, Metrics: o.rule.Metrics, Dimensions: append(slices.Clone(o.rule.Dimensions), period)}}
+	for _, r := range o.orders {
+		if !blankOracle(r[period]) {
+			inner.orders = append(inner.orders, r)
+		}
+	}
+	var last oracleValue
+	list := inner.run()
+	for _, r := range list {
+		if last == nil || order(r[period], last) > 0 {
+			last = r[period]
+		}
+	}
+	for _, r := range o.rows {
+		r[ref] = nil
+		for _, one := range list {
+			if one[period] == last && partKey(one, o.rule.Dimensions) == partKey(r, o.rule.Dimensions) {
+				r[ref] = one[ref]
+			}
+		}
+	}
+}
+
+// transform 在算出的指标上求占比、排名、累计、环比或同比，改写该列。within 是占比与排名的比较范围。
+func (o *oracleRun) transform(ref, kind, within string) {
 	period := o.rule.PeriodFieldID
 	others := slices.DeleteFunc(slices.Clone(o.rule.Dimensions), func(id string) bool { return id == period })
 	var same []string
 	if period != "" {
 		same = []string{period}
+	}
+	if within != "" {
+		same = append(same, within)
 	}
 	// 平台把每一步的结果保留 6 位小数，变换以保留后的数值计算；合计接近 0 时差别会放大到看得见。
 	for _, r := range o.rows {
@@ -661,6 +762,9 @@ func (o *oracleRun) baselines() {
 		}
 		for _, g := range groups {
 			for _, t := range g.Terms() {
+				if t.Trend() {
+					o.trend(t)
+				}
 				if t.Base == nil || t.Base.Type == "ref" {
 					continue
 				}
@@ -703,7 +807,7 @@ func (o *oracleRun) keep(hit func(i int) bool) {
 
 // run 按规则的含义算出结果行。
 func (o *oracleRun) run() []oracleRow {
-	o.base = map[string]map[int]oracleValue{}
+	o.base, o.trends = map[string]map[int]oracleValue{}, map[string]bool{}
 	source := o.orders
 	o.rows = source
 	if o.rule.Scope != nil {
@@ -736,7 +840,7 @@ func (o *oracleRun) run() []oracleRow {
 	for _, k := range metrics {
 		m := o.rule.Metrics[k]
 		ref := engine.StructuredMetricRef + m.ID
-		side := func(i int, field string, where *engine.StructuredGroup) oracleValue {
+		side := func(i int, agg, field string, where *engine.StructuredGroup) oracleValue {
 			switch {
 			case strings.HasPrefix(field, engine.StructuredMetricRef) || !o.rule.Grouped():
 				return o.rows[i][field]
@@ -755,17 +859,17 @@ func (o *oracleRun) run() []oracleRow {
 				if len(peers) == 0 {
 					return nil
 				}
-				return o.aggregate(peers, m.Aggregation, field, where)
+				return o.aggregate(peers, agg, field, where)
 			}
-			return o.aggregate(groups[i], m.Aggregation, field, where)
+			return o.aggregate(groups[i], agg, field, where)
 		}
 		values := make([]oracleValue, len(o.rows))
 		for i := range o.rows {
-			values[i] = side(i, m.FieldID, m.Where)
+			values[i] = side(i, m.Aggregation, m.FieldID, m.Where)
 			if m.Operator != "" {
 				right := oracleValueOf(m.RightValue)
 				if m.RightValue == nil {
-					right = side(i, m.RightFieldID, m.RightWhere)
+					right = side(i, m.RightAgg(), m.RightFieldID, m.RightWhere)
 				}
 				values[i] = calculate(m.Operator, values[i], right)
 			}
@@ -773,8 +877,17 @@ func (o *oracleRun) run() []oracleRow {
 		for i := range o.rows {
 			o.rows[i][ref] = values[i]
 		}
-		if m.Transform != "" {
-			o.transform(ref, m.Transform)
+		if m.PeriodFieldID != "" && !slices.Contains(o.rule.Dimensions, m.PeriodFieldID) {
+			o.latest(k)
+		} else if m.Transform != "" {
+			if o.rule.PeriodFieldID == "" && m.PeriodFieldID != "" {
+				// 期间是维度但规则没有指定期间：按指标自己的期间计算。
+				o.rule.PeriodFieldID = m.PeriodFieldID
+				o.transform(ref, m.Transform, m.Within)
+				o.rule.PeriodFieldID = ""
+			} else {
+				o.transform(ref, m.Transform, m.Within)
+			}
 		}
 	}
 	// 指标都算完后保留 6 位小数：条件与排序看到的就是结果中的数值；指标之间的引用在此之前按原算式算完。
