@@ -149,3 +149,79 @@ func TestReleasedWritingKeepsAmountUnit(t *testing.T) {
 		}
 	}
 }
+
+// unmarkedAmountJob 是一份金额列没有登记单位的撰写任务：列名即字段编码，数值以万元存放，与线上的产品收入单元相同。
+func unmarkedAmountJob() *unitAnalysisJob {
+	table := engine.DetailTable{Total: 2, Columns: []engine.RelColumn{{ID: "org", Name: "org", Type: "string"}, {ID: "nd_sj", Name: "nd_sj", Type: "decimal"}, {ID: "yd_sj", Name: "yd_sj", Type: "decimal"}},
+		Rows: [][]any{{"华东", json.Number("43012.3"), json.Number("4628")}, {"华南", json.Number("51877.9"), json.Number("5120")}}}
+	return compiledWritingJob("产品收入", "", engine.RuleOptimization{}, topicConclusionBlock{}, []detailOutput{{Label: "收入", Dataset: "ds", Table: table}}, nil)
+}
+
+// submitItems 以给定的条目提交一份单元结论，返回工具结果的文字。
+func submitItems(t *testing.T, h *ruleConfigMCPHandler, items ...string) (string, bool) {
+	t.Helper()
+	res := callTool(t, h, "submit_unit_conclusion", body{"title": "产品收入", "sections": []body{{"heading": "", "layout": "paragraphs", "items": items}}, "references": []body{{"dataset": "d1", "row": 1}}})
+	raw, _ := json.Marshal(res.StructuredContent)
+	return string(raw), !res.IsError
+}
+
+// TestUnmarkedAmountHint 复现「4.3 亿元」反复被退回：列没有登记单位，平台无法确定原值 43012.3 是元还是万元。
+// 退回说明须给出原值、两种读法与换算写法，照做即通过；平台不自行认定单位，未换算的数字仍不放行。
+func TestUnmarkedAmountHint(t *testing.T) {
+	h := newRuleConfigMCPHandler(unmarkedAmountJob())
+	h.numberMode = numberCheckEnforce
+	text, ok := submitItems(t, h, "华东当月收入 4,628 万元，年累收入 4.3 亿元。")
+	if ok {
+		t.Fatal("平台不能自行认定单位")
+	}
+	for _, want := range []string{"43012.3", "没有登记金额单位", "以元存放时是 4.30万", "43012.3 / 10000"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("退回说明缺少 %q：%s", want, text)
+		}
+	}
+	okBody(t, callTool(t, h, "compute", body{"items": []body{{"label": "华东年累收入（亿元）", "expr": "43012.3 / 10000"}}}))
+	if text, ok = submitItems(t, h, "华东当月收入 4,628 万元，年累收入 4.3 亿元。"); !ok {
+		t.Fatalf("换算后应通过：%s", text)
+	}
+	// 与任何原值都对不上的数字没有提示。
+	if text, _ = submitItems(t, h, "年累收入 9.9 亿元。"); strings.Contains(text, "没有登记金额单位") {
+		t.Fatalf("不应给出提示：%s", text)
+	}
+}
+
+// TestSettleUnit 复现一个数字没有出处就丢弃整份结论、改用指标表：现在只删去所在的句子，其余已核对的文字照常交付并注明。
+// 删去过半或全部文字没有依据时，仍按未通过核对改用指标表；任何情况下未核实的数字都不会交付。
+func TestSettleUnit(t *testing.T) {
+	deliver := func(items ...string) topicUnitConclusion {
+		units := []topicUnitConclusion{{Unit: "产品收入", Report: &topicConclusionReport{Title: "指标表", Method: "compiled"}, analysis: unmarkedAmountJob()}}
+		(&Server{}).writeCompiled(t.Context(), units, compiledWritingReserve, func(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
+			h := newRuleConfigMCPHandler(job)
+			h.numberMode = numberCheckEnforce
+			for i := range numberGateMaxRejects + 1 {
+				if text, ok := submitItems(t, h, items...); ok != (i == numberGateMaxRejects) {
+					t.Fatalf("第 %d 次提交：%s", i+1, text)
+				}
+			}
+			if len(unverifiedReasons(h.acceptedReport())) == 0 {
+				t.Fatal("用例须含未核实的数字")
+			}
+			return h.settleUnit(ctx, h.acceptedReport()), nil
+		})
+		return units[0]
+	}
+	kept := deliver("华东当月收入 4,628 万元，高于目标。其中海外 7.77 亿元。", "华南当月收入 5,120 万元，为两区最高。")
+	if kept.Report.Title != "产品收入" || strings.Join(kept.Report.Sections[0].Items, "|") != "华东当月收入 4,628 万元，高于目标。|华南当月收入 5,120 万元，为两区最高。" {
+		t.Fatalf("%+v", kept.Report)
+	}
+	if kept.Report.Trimmed != 1 || len(kept.Notes) != 1 || !strings.Contains(kept.Notes[0], "1 处内容") || len(unverifiedReasons(kept.Report)) != 0 {
+		t.Fatalf("%d %v", kept.Report.Trimmed, kept.Notes)
+	}
+	for name, items := range map[string][]string{
+		"删去过半":  {"华东当月收入 4,628 万元。", "其中海外收入 7.77 亿元，占全部产品收入的 66.6%，明显高于同期水平。"},
+		"全部无依据": {"海外收入 7.77 亿元。"},
+	} {
+		if got := deliver(items...); got.Report.Title != "指标表" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "指标表") {
+			t.Errorf("%s：%+v %v", name, got.Report, got.Notes)
+		}
+	}
+}

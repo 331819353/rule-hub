@@ -44,3 +44,31 @@ func TestTextComparisonsAgreeWithPercentages(t *testing.T) {
 		t.Fatalf("issues = %+v", issues)
 	}
 }
+
+// TestTextComparisonsOnlyFlagProvable 核对只凭文字无法断定的比较不判为矛盾：写成「下降 8%」的变化率实为 -8%，
+// 四舍五入后恰等于阈值的数值可能仍在阈值之下，「均」只统领同一类指标。确实矛盾的照常指出。
+func TestTextComparisonsOnlyFlagProvable(t *testing.T) {
+	for _, s := range []string{
+		"欧洲区收入同比下降 8%，低于 2%",
+		"欧洲区收入同比下滑了 8.5%，未达 3%",
+		"欧洲区收入降幅 8%，超过 5%",
+		"利润完成率 80%，未达 80%",
+		"利润完成率 100.0%，超过 100%",
+		"收入同比增长 120%，收入完成率 70%、利润完成率 60%，均未达 80%",
+		"收入占比 85%，同比下降 3%、环比下降 5%，均低于 2%",
+	} {
+		if msg := textContradiction(s); msg != "" {
+			t.Errorf("误判 %q：%s", s, msg)
+		}
+	}
+	for _, s := range []string{
+		"欧洲区收入同比下降 8%，高于 10%",
+		"欧洲区收入同比增长 8%，低于 2%",
+		"收入同比增长 120%，收入完成率 70%、利润完成率 90%，均未达 80%",
+		"利润完成率 80.1%，未达 80%",
+	} {
+		if textContradiction(s) == "" {
+			t.Errorf("没有指出矛盾：%s", s)
+		}
+	}
+}

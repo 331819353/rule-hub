@@ -102,6 +102,8 @@ type verificationIssue struct {
 	Dataset   string `json:"dataset,omitempty"`
 	Assertion string `json:"assertion,omitempty"`
 	Message   string `json:"message"`
+	// shape 是隐去数值后的失败形态，只写入日志，供排查同类误判，不返回给智能体与页面。
+	shape string
 }
 
 // ruleVerification summarizes one logic rule: where it applies, which

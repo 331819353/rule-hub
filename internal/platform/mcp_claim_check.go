@@ -248,7 +248,7 @@ func (h *ruleConfigMCPHandler) peekDataset(rawArgs json.RawMessage) mcpToolResul
 	args.ctx = h.job.ctx
 	res, err := executeMCPDatasetQuery(ds, args)
 	if err != nil {
-		return mcpToolError(body{"error": err.Error()})
+		return mcpToolError(body{"error": h.queryError(ds, err)})
 	}
 	return mcpToolOK(res)
 }

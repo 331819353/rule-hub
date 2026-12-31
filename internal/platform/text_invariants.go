@@ -57,11 +57,41 @@ func isReferencePercent(s string, start int) bool {
 // textSentenceSplit splits a unit's text into sentences.
 var textSentenceSplit = regexp.MustCompile(`[。；;！!？?\n]`)
 
+// textDecline 匹配紧挨百分数之前的下降类用语。「下降 8%」的变化率是 -8%，按 8% 比较会把「下降 8%，低于 2%」误判为矛盾。
+var textDecline = regexp.MustCompile(`(?:下降|下滑|回落|降低|减少|下跌|降幅|跌幅|负增长|缩减)[^\d%，,、：:]{0,6}$`)
+
+// textMetricKind 判断百分数属于增幅类还是完成率、占比等比率，依据是它与前一个百分数之间最近的指标用语；看不出时返回空文本。
+func textMetricKind(between string) string {
+	words := ratioWord.FindAllString(between, -1)
+	if len(words) == 0 {
+		return ""
+	}
+	if growthWord.MatchString(words[len(words)-1]) {
+		return "增幅"
+	}
+	return "比率"
+}
+
+// textDigits 匹配日志中须隐去的数值。
+var textDigits = regexp.MustCompile(`\d+(?:\.\d+)?`)
+
 // textPercent is one percentage in a sentence (byte offsets).
 type textPercent struct {
 	start, end int
 	value      *big.Rat
 	text       string
+	// decline 表示前面是下降类用语，实际变化率可能是负数；kind 是指标类别。
+	decline bool
+	kind    string
+}
+
+// contradicts 判断百分数与比较用语是否确实矛盾。只凭文字无法断定的不算：下降类用语按正负两种读法都不成立才算；
+// 与阈值恰好相等时，四舍五入之前的数值可能在阈值的任何一侧。
+func (p textPercent) contradicts(holds func(*big.Rat) bool, limit *big.Rat) bool {
+	if holds(p.value) || limit != nil && p.value.Cmp(limit) == 0 {
+		return false
+	}
+	return !p.decline || !holds(new(big.Rat).Neg(p.value))
 }
 
 // parseSignedRat parses digits with an optional sign (-, −, +).
@@ -83,7 +113,7 @@ func checkTextComparisons(units []*statementUnit) []verificationIssue {
 	for _, u := range units {
 		for _, sentence := range textSentenceSplit.Split(string(u.text), -1) {
 			if msg := textContradiction(sentence); msg != "" {
-				out = append(out, verificationIssue{Code: textComparisonCode, Message: fmt.Sprintf(
+				out = append(out, verificationIssue{Code: textComparisonCode, shape: textDigits.ReplaceAllString(msg, "#"), Message: fmt.Sprintf(
 					"表述与数值矛盾：%s（「%s」）。请按数据重新判断该对象落在规则的哪个分支，改用对应的表述", msg, clipRunes(strings.TrimSpace(sentence), 80))})
 			}
 		}
@@ -100,6 +130,7 @@ func textContradiction(s string) string {
 		start, end int
 		all        bool
 		holds      func(*big.Rat) bool
+		limit      *big.Rat // 比较的阈值；区间没有单一阈值，为空
 		phrase     string
 	}
 	var claims []claim
@@ -117,7 +148,7 @@ func textContradiction(s string) string {
 		default:
 			holds = func(x *big.Rat) bool { return x.Cmp(y) < 0 }
 		}
-		claims = append(claims, claim{start: m[0], end: m[1], all: m[2] >= 0, holds: holds, phrase: strings.TrimSpace(s[m[4]:m[1]])})
+		claims = append(claims, claim{start: m[0], end: m[1], all: m[2] >= 0, holds: holds, limit: y, phrase: strings.TrimSpace(s[m[4]:m[1]])})
 		spans = append(spans, [2]int{m[0], m[1]})
 	}
 	for _, m := range textRangePattern.FindAllStringSubmatchIndex(s, -1) {
@@ -146,12 +177,15 @@ func textContradiction(s string) string {
 		return false
 	}
 	var percents []textPercent
+	last := 0
 	for _, m := range textPercentPattern.FindAllStringSubmatchIndex(s, -1) {
 		if inSpan(m[0]) || inSpan(m[4]) || isReferencePercent(s, m[0]) {
 			continue
 		}
 		if v := parseSignedRat(s[m[2]:m[3]], s[m[4]:m[5]]); v != nil {
-			percents = append(percents, textPercent{start: m[0], end: m[1], value: v, text: strings.TrimSpace(s[m[0]:m[1]])})
+			percents = append(percents, textPercent{start: m[0], end: m[1], value: v, text: strings.TrimSpace(s[m[0]:m[1]]),
+				decline: s[m[2]:m[3]] == "" && textDecline.MatchString(s[last:m[0]]), kind: textMetricKind(s[last:m[0]])})
+			last = m[1]
 		}
 	}
 	for _, c := range claims {
@@ -162,6 +196,10 @@ func textContradiction(s string) string {
 				continue
 			}
 			if c.all {
+				// 「均」只统领同一类指标：完成率均未达 80% 与前面的同比增幅无关。
+				if len(subjects) > 0 && p.kind != "" && subjects[0].kind != "" && p.kind != subjects[0].kind {
+					continue
+				}
 				subjects = append(subjects, p)
 				continue
 			}
@@ -171,7 +209,7 @@ func textContradiction(s string) string {
 			break
 		}
 		for _, p := range subjects {
-			if !c.holds(p.value) {
+			if p.contradicts(c.holds, c.limit) {
 				return fmt.Sprintf("「%s」与「%s」不符", p.text, c.phrase)
 			}
 		}

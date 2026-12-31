@@ -85,8 +85,9 @@ func compiledWritingJob(title, design string, opt engine.RuleOptimization, metri
 }
 
 // compiledNotice 说明撰写任务的数据来源与边界，随上下文交给智能体。
-const compiledNotice = "本单元的数据已按发布时核对过的算子链加工完成，datasets 就是最终结果，没有也不需要加工工具：请直接读取（行数较多时用 query_dataset），按设计思路撰写结论，用 submit_unit_conclusion 提交。" +
+const compiledNotice = "本单元的数据已按发布时核对过的算子链加工完成，datasets 就是最终结果，没有也不需要加工工具：请直接读取（行数较多时用 query_dataset；各数据集的字段不同，规则新增的列只在对应的结果表中，查询时以该数据集列出的 columns 为准），按设计思路撰写结论，用 submit_unit_conclusion 提交。" +
 	"结论中的每个数字都须取自 datasets、对它们的查询或 compute 结果；已经是比率或合计的指标不要再求和、平均。" +
+	"金额列没有写明单位时，先按作者说明的单位与量级判断它以元还是万元存放，再用 compute 换算后写成万或亿（以万元存放的 43012.3 写成 4.3 亿元时计算 43012.3 / 10000），不要心算。" +
 	"「业务提示」列是规则对该指标的判定，写到相关对象时须沿用其判断，不得改变等级或自行归因。" +
 	"结论写给业务读者：不要提及设计思路、规则配置，也不要说明哪些要求没有采纳。"
 
@@ -115,6 +116,39 @@ func (s *Server) writeCompiledUnits(ctx context.Context, units []topicUnitConclu
 	s.writeCompiled(ctx, units, reserve, func(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
 		return s.runUnitAnalysisStages(ctx, job)
 	})
+}
+
+// settleUnit 在退回次数用完后处理仍没有依据的数字：只删去所在的句子、单元格、标题或表格，其余已核对的文字照常交付。
+//
+// 整份丢弃会因为一两个数字失去全部按设计思路写好的内容。核对标准不变：删减后重新核对，仍有未核实的数字、或正文删去过半时
+// 返回原结论，由 writeCompiled 按未通过核对处理，改用结果表。其他核对未通过时也不处理。
+func (h *ruleConfigMCPHandler) settleUnit(ctx context.Context, report *topicConclusionReport) *topicConclusionReport {
+	if report == nil || report.NumberCheck == nil || report.NumberCheck.Status != numberCheckUnverified && report.NumberCheck.Status != numberCheckUnmatched {
+		return report
+	}
+	next := report.clone()
+	trim := &reportTrimmer{report: next, title: escapeInlineHTMLText(h.job.title), titles: designRuleOf(h.job.design).Titles, touched: map[string]bool{}}
+	clean := trim.numbers(h)
+	trim.compact()
+	next.Trimmed = trim.count
+	before, after := reportLength(report), reportLength(next)
+	kept := clean && after*2 >= before && len(unverifiedReasons(next)) == 0
+	slog.WarnContext(ctx, "unit conclusion trimmed", "unit", h.job.title, "removed", trim.count, "sections", len(next.Sections), "before", before, "after", after, "clean", clean, "kept", kept)
+	if !kept {
+		return report
+	}
+	return next
+}
+
+// reportLength 是各板块正文的字数，不含标题与表头，用于判断删减后还剩多少内容。
+func reportLength(report *topicConclusionReport) int {
+	n := 0
+	for _, pt := range conclusionTexts(report) {
+		if strings.Contains(pt[0], "/items/") || strings.Contains(pt[0], "/rows/") {
+			n += len([]rune(strings.TrimSpace(pt[1])))
+		}
+	}
+	return n
 }
 
 // noMatches 判断单元读到了数据，但没有对象符合规则条件。这是正常的业务结果，不必撰写，也不算撰写失败；
@@ -173,6 +207,10 @@ func (s *Server) writeCompiled(ctx context.Context, units []topicUnitConclusion,
 				report.Sections[i].markup = markupAll
 			}
 			unit.Report = report
+			if report.Trimmed > 0 {
+				noteDegraded(ctx, "「"+unit.Unit+"」的结论删去了部分内容。", []string{fmt.Sprintf("%d 处内容的数字未能对应到加工或查询结果", report.Trimmed)}, nil)
+				unit.Notes = append(unit.Notes, fmt.Sprintf("结论中有 %d 处内容找不到数据依据，已删去，其余内容均已通过核对。", report.Trimmed))
+			}
 			_ = rulePreviewStep(ctx, "reviewing", "read", "「"+unit.Unit+"」的单元结论已完成。")
 		})
 	}

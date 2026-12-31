@@ -92,6 +92,8 @@ type ruleConfigShared struct {
 	// computedLabels holds the label of each compute result, so the merge
 	// stage can reuse a batch's results by id.
 	computedLabels map[string]string
+	// computedUnits 保存每个计算结果的单位，后续计算以 {c1} 引用时沿用。
+	computedUnits map[string]figureUnit
 	// recompute is the independent recompute gate's cache and counters.
 	recompute *recomputeState
 	// columnTotals caches the ledger entries for the whole-column totals of
@@ -305,7 +307,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "compute",
-			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。只计算结论会写到的数字，集中提交，不要逐个调用；每次最多 100 项，超过时只计算前 100 项，其余请接着提交。后面的项可以引用前面的结果。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/|b|*100（同比、环比用它，基期为负时方向才正确）；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
+			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。只计算结论会写到的数字，不要为整张表逐行计算（表格写结果集已有的列），集中提交，不要逐个调用；每次最多 100 项，超过时只计算前 100 项，其余请接着提交；每个阶段合计最多 500 项。已注明单位的金额按万、亿改写时直接写，不必计算。后面的项可以引用前面的结果。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/|b|*100（同比、环比用它，基期为负时方向才正确）；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -316,7 +318,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"label": body{"type": "string", "description": "这个数字的业务含义，例如「华东营收占比」"},
+								"label": body{"type": "string", "description": "这个数字的业务含义，例如「华东营收占比」；金额换算须写明换算后的单位，例如「华东收入（万元）」"},
 								"expr":  body{"type": "string", "description": "表达式，例如 pct(4231.5, 16008.54) 或 round({c1} / 10000, 2)"},
 							},
 							"required": []string{"label", "expr"},
@@ -1560,23 +1562,32 @@ type mcpComputeArgs struct {
 // computePendingLabels 是超量提示中最多列出的未计算项名称数，避免提示过长。
 const computePendingLabels = 30
 
-// computeOverflowHint 说明超出单次上限、尚未计算的项，请模型只补交这些项。rest 为空时返回空文本。
-// 整批退回时，模型常把只超出一两项的同一批内容反复重交，直到因没有进展被停止；
-// 因此照算前 computeMaxItems 项，并逐一列出剩余项的名称。
-func computeOverflowHint(rest []mcpComputeItem) string {
-	if len(rest) == 0 {
-		return ""
-	}
+// computePending 列出尚未计算的项的名称，过多时只列一部分。
+func computePending(rest []mcpComputeItem) string {
 	labels := make([]string, 0, computePendingLabels)
 	for _, item := range rest[:min(len(rest), computePendingLabels)] {
 		labels = append(labels, "「"+clipBytes(strings.TrimSpace(item.Label), 200)+"」")
 	}
-	more := ""
+	out := strings.Join(labels, "、")
 	if len(rest) > computePendingLabels {
-		more = "等"
+		out += "等"
 	}
-	return fmt.Sprintf("本次收到 %d 项，每次最多 %d 项：前 %d 项已计算并保存，不要重交；其余 %d 项没有计算：%s%s。结论会写到的，请只把这些项再提交一次；用不到的直接略过。",
-		computeMaxItems+len(rest), computeMaxItems, computeMaxItems, len(rest), strings.Join(labels, "、"), more)
+	return out
+}
+
+// computeOverflowHint 说明没有计算的项。kept 是已计算的项数，rest 是其余项，为空时返回空文本；full 表示本阶段名额已用完。
+// 整批退回时，模型常把只超出一两项的同一批内容反复重交，直到因没有进展被停止；
+// 因此无论超出单次上限还是阶段名额，都照算放得下的前几项，并逐一列出剩余项的名称。
+func computeOverflowHint(kept int, rest []mcpComputeItem, full bool) string {
+	if len(rest) == 0 {
+		return ""
+	}
+	if full {
+		return fmt.Sprintf("本次收到 %d 项，本阶段最多保存 %d 项计算结果，名额已用完：前 %d 项已计算并保存，其余 %d 项没有计算：%s。不要再提交 compute，请用已有结果撰写并提交，没有算出的数字不要写。",
+			kept+len(rest), computeMaxResults, kept, len(rest), computePending(rest))
+	}
+	return fmt.Sprintf("本次收到 %d 项，每次最多 %d 项：前 %d 项已计算并保存，不要重交；其余 %d 项没有计算：%s。结论会写到的，请只把这些项再提交一次；用不到的直接略过。",
+		kept+len(rest), computeMaxItems, kept, len(rest), computePending(rest))
 }
 
 // compute evaluates derived figures (shares, differences, growth rates,
@@ -1584,7 +1595,8 @@ func computeOverflowHint(rest []mcpComputeItem) string {
 // number from the ledger (or a small integer / power of ten), and earlier
 // results are referenced as {c1}; results join the ledger, so the figures a
 // conclusion derives are traceable too. An error saves nothing; a call over
-// computeMaxItems computes the first computeMaxItems and names the rest.
+// computeMaxItems, or over what is left of the stage quota, computes the first
+// items that fit and names the rest.
 func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	var args mcpComputeArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -1592,13 +1604,6 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	}
 	if len(args.Items) == 0 {
 		return mcpToolError(body{"error": "items 为空，没有收到任何计算项。请按 {\"items\":[{\"label\":\"…\",\"expr\":\"…\"}]} 提交至少 1 项；没有需要计算的数字时不必调用 compute"})
-	}
-	// 超过单次上限时只处理前面的项，其余在结果中列出名称，由模型补交。
-	overflow := ""
-	if n := len(args.Items); n > computeMaxItems {
-		slog.Warn("compute call truncated", "request_id", h.job.requestID, "title", h.job.title, "items", n, "limit", computeMaxItems)
-		overflow = computeOverflowHint(args.Items[computeMaxItems:])
-		args.Items = args.Items[:computeMaxItems]
 	}
 	ledger := h.numberLedger()
 	// The whole call runs under the lock: group stages compute concurrently,
@@ -1611,10 +1616,23 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	for id, v := range h.computed {
 		values[id] = v
 	}
+	units := maps.Clone(h.computedUnits)
+	if units == nil {
+		units = map[string]figureUnit{}
+	}
+	var unstated []string
 	next := len(h.computed)
-	if msg := h.computeQuota(len(args.Items)); msg != "" {
+	left, refusal := h.computeQuota()
+	if refusal != "" {
 		slog.Warn("compute quota reached", "request_id", h.job.requestID, "title", h.job.title, "items", len(args.Items), "limit", computeMaxResults)
-		return mcpToolError(body{"error": msg})
+		return mcpToolError(body{"error": refusal})
+	}
+	// 超过单次上限或阶段名额时只处理放得下的前几项，其余在结果中列出名称。
+	overflow := ""
+	if n, keep := len(args.Items), min(computeMaxItems, left); n > keep {
+		slog.Warn("compute call truncated", "request_id", h.job.requestID, "title", h.job.title, "items", n, "kept", keep, "quota_left", left)
+		overflow = computeOverflowHint(keep, args.Items[keep:], left == keep)
+		args.Items = args.Items[:keep]
 	}
 	if problems := computeLiteralProblems(args.Items, values, next, h.job.params, ledger); len(problems) > 0 {
 		return mcpToolError(body{"error": strings.Join(problems, "\n") +
@@ -1645,10 +1663,19 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		}
 		id := "c" + strconv.Itoa(next+i+1)
 		values[id], added[id] = v, v
-		l := &numberLedger{}
-		l.add(v, ledgerCompute, fmt.Sprintf("计算 %s「%s」", id, label))
-		entries = append(entries, l.entries...)
-		results = append(results, body{"id": id, "label": label, "value": formatRatValue(v)})
+		units[id] = ledger.expressionUnit(node, values, units, label)
+		computed := computedEntry(v, id, label, units[id])
+		entries = append(entries, computed...)
+		result := body{"id": id, "label": label, "value": formatRatValue(v)}
+		// 返回换算后的单位，智能体据此书写；单位不明时说明须在名称中写明。
+		for _, e := range computed {
+			if e.money != 0 {
+				result["unit"] = moneyUnitNames[e.money]
+			} else if e.unstated && e.monetary {
+				unstated = append(unstated, id)
+			}
+		}
+		results = append(results, result)
 	}
 	if h.computed == nil {
 		h.computed = map[string]*big.Rat{}
@@ -1660,6 +1687,10 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		h.computedLabels = map[string]string{}
 	}
 	maps.Copy(h.computed, added)
+	h.computedUnits = units
+	if len(unstated) > 0 {
+		overflow += strings.Join(unstated, "、") + " 的来源列没有登记金额单位，写入结论前须确认换算后的单位，并在名称中写明（如「华东收入（万元）」）重新计算。"
+	}
 	for _, r := range results {
 		id := r["id"].(string)
 		h.owners[id] = h.batch
@@ -1726,7 +1757,7 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 	args.ctx = h.job.ctx
 	res, err := executeMCPDatasetQuery(ds, args)
 	if err != nil {
-		return mcpToolError(body{"error": err.Error()})
+		return mcpToolError(body{"error": h.queryError(ds, err)})
 	}
 	h.recordQuery(ds, res)
 	return mcpToolOK(res)
@@ -1745,7 +1776,7 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 		return mcpToolError(body{
 			"accepted": false,
 			"errors":   []string{"JSON 参数格式错误：" + err.Error()},
-			"feedback": "请按 { title, sections, references?, tones? } 格式提交有效 JSON。",
+			"feedback": submissionShapeFeedback(rawArgs),
 		})
 	}
 	if reason := conclusionTableIssue(candidate.Sections); reason != "" {
@@ -1901,7 +1932,9 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	}
 	// The accepted report keeps the processed datasets for preview; the copy
 	// returned to the agent omits them so the tool result stays small.
+	// 证据明细是平台为每条引用附上的整行数据，列较多时可达十几万字节；智能体据此判断体积会退回已经通过的结论，而模型无从精简。
 	returned := *report
+	returned.Evidence = nil
 	report.NumberCheck = numbers
 	report.Recompute = recomputed
 	h.attachChain(report)
@@ -2230,7 +2263,7 @@ func (h *analysisTopicMCPHandler) submitFullTopic(rawArgs json.RawMessage) mcpTo
 		return mcpToolError(body{
 			"accepted": false,
 			"errors":   []string{"JSON 参数格式错误：" + err.Error()},
-			"feedback": "请按 { title, sections, references?, tones? } 格式提交有效 JSON。",
+			"feedback": submissionShapeFeedback(rawArgs),
 		})
 	}
 	if reason := conclusionTableIssue(candidate.Sections); reason != "" {
@@ -2292,7 +2325,9 @@ func (h *analysisTopicMCPHandler) submitFullTopic(rawArgs json.RawMessage) mcpTo
 	if feedback := h.coverageFeedback(candidate.Sections, report, extra.Final); feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
+	// 证据明细只供平台保存，不返回给智能体，见 submitFullConclusion。
 	returned := *report
+	returned.Evidence = nil
 	if h.data != nil {
 		if feedback := h.checkNumbers(report, extra.Final); feedback != "" {
 			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})

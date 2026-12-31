@@ -488,6 +488,9 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		}
 	}
 	orchestrated()
+	if err == nil && job.compiled {
+		report = handler.settleUnit(ctx, report)
+	}
 	if err == nil && report != nil && job.orchestrating {
 		// 没有实现核心计算时，不再复核替代分析的文字，也不把它写入预览、缓存或链路版本。
 		if reason := unsupportedCalculation(job.optimization, report); reason != "" {

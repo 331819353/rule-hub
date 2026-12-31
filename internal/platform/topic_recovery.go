@@ -264,32 +264,7 @@ func (h *analysisTopicMCPHandler) settle(ctx context.Context, report *topicConcl
 		}
 		next.ClaimCheck = &settled
 	}
-	rejections := 0
-	if report.NumberCheck != nil {
-		rejections = report.NumberCheck.Rejections
-	}
-	clean := false
-	for range topicSettleRounds {
-		check := h.data.checkNumbersAndOwners(next, numberCheckEnforce)
-		check.Rejections = rejections
-		next.NumberCheck = check
-		if check.Status != numberCheckUnmatched {
-			clean = true
-			break
-		}
-		changed := false
-		for _, f := range slices.Concat(check.Unmatched, check.Misattributed) {
-			mentions := func(sentence string) bool { return f.Text != "" && strings.Contains(sentence, f.Text) }
-			// 先找单独核对也有问题的句子；问题依赖上下文时，改为删去出现该数字的句子。
-			changed = trim.drop(f.Path, func(sentence string) bool { return mentions(sentence) && h.faultySentence(sentence) }, mentions) || changed
-		}
-		if !changed {
-			break
-		}
-	}
-	if !clean {
-		next.NumberCheck.Status = numberCheckUnverified
-	}
+	clean := trim.numbers(h.data)
 	trim.compact()
 	if len(next.Sections) == 0 {
 		return nil
@@ -303,8 +278,13 @@ func (h *analysisTopicMCPHandler) settle(ctx context.Context, report *topicConcl
 
 // faultySentence 单独核对一句话中的数字，避免误删恰好含有相同数字的其他句子。
 func (h *analysisTopicMCPHandler) faultySentence(sentence string) bool {
+	return h.data.faultySentence(sentence)
+}
+
+// faultySentence 单独核对一句话，判断其中的数字是否没有依据。
+func (h *ruleConfigMCPHandler) faultySentence(sentence string) bool {
 	one := &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "paragraphs", Items: []string{escapeInlineHTMLText(sentence)}}}}
-	return h.data.checkNumbersAndOwners(one, numberCheckEnforce).Status == numberCheckUnmatched
+	return h.checkNumbersAndOwners(one, numberCheckEnforce).Status == numberCheckUnmatched
 }
 
 // reportTrimmer 就地清空有问题的文字，最后由 compact 统一移除空白，期间各处路径保持不变。
@@ -314,6 +294,37 @@ type reportTrimmer struct {
 	titles  []string        // 设计思路声明的板块标题，不能清空
 	touched map[string]bool // 有单元格被清空的行，以及整个清空的板块
 	count   int             // 删去的处数
+}
+
+// numbers 反复核对数字并删去没有依据的句子、单元格、标题或表格，直到其余数字全部有依据；核对结果写入结论。
+// 返回假表示仍有删不掉的问题，结论标为未核实。主题与单元共用。
+func (t *reportTrimmer) numbers(h *ruleConfigMCPHandler) bool {
+	rejections := 0
+	if t.report.NumberCheck != nil {
+		rejections = t.report.NumberCheck.Rejections
+	}
+	for range topicSettleRounds {
+		check := h.checkNumbersAndOwners(t.report, numberCheckEnforce)
+		check.Rejections = rejections
+		t.report.NumberCheck = check
+		if check.Status != numberCheckUnmatched {
+			return true
+		}
+		changed := false
+		for _, f := range slices.Concat(check.Unmatched, check.Misattributed) {
+			// f.Text 是数字与单位相连的写法，原文可能写成「4.3 亿元」，比较前去掉空白，否则会误删整段。
+			mentions := func(sentence string) bool {
+				return f.Text != "" && strings.Contains(strings.Join(strings.Fields(sentence), ""), strings.Join(strings.Fields(f.Text), ""))
+			}
+			// 先找单独核对也有问题的句子；问题依赖上下文时，改为删去出现该数字的句子。
+			changed = t.drop(f.Path, func(sentence string) bool { return mentions(sentence) && h.faultySentence(sentence) }, mentions) || changed
+		}
+		if !changed {
+			break
+		}
+	}
+	t.report.NumberCheck.Status = numberCheckUnverified
+	return false
 }
 
 // drop 删去 path 处的问题文字，返回是否有改动。正文依次用 faulty 定位有问题的句子，都定位不到时删去整段；
@@ -468,7 +479,7 @@ func (report *topicConclusionReport) recoveryNotices() []string {
 		out = append(out, "综合分析在提交前中断，主题结论由中断前已写好并通过核对的内容整理而成，个别板块可能缺少。")
 	}
 	if report.Trimmed > 0 {
-		out = append(out, fmt.Sprintf("主题结论中有 %d 处内容找不到数据依据，已删去，其余内容均已通过核对。", report.Trimmed))
+		out = append(out, fmt.Sprintf("结论中有 %d 处内容找不到数据依据，已删去，其余内容均已通过核对。", report.Trimmed))
 	}
 	return out
 }

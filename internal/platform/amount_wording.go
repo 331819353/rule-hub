@@ -133,9 +133,10 @@ func (n displayedNumber) total() (center, half float64) {
 }
 
 // amountConflict 判断金额是否写错了单位：数字与某个已知单位的金额相同，而按所写单位折合后对不上任何结果。
-// 同样的数字也属于非金额指标，或由规则、计算给出时不作判断。返回的 sure 表示正确写法唯一。
+// 同样的数字也属于非金额指标，或由规则给出时不作判断。返回的 sure 表示正确写法唯一。
+// 位数很少的数字容易偶然相同，只在相同数字全部来自单位已知的换算结果时才判断。
 func (l *numberLedger) amountConflict(n displayedNumber) (hit ledgerEntry, sure, found bool) {
-	if !n.amount() || n.digits() < amountMinDigits {
+	if !n.amount() {
 		return ledgerEntry{}, false, false
 	}
 	l.seal()
@@ -154,7 +155,7 @@ func (l *numberLedger) amountConflict(n displayedNumber) (hit ledgerEntry, sure,
 	sure = true
 	for _, e := range l.between(n.value-rawHalf, n.value+rawHalf) {
 		switch {
-		case e.plain || e.kind == ledgerRule:
+		case e.plain || e.kind == ledgerRule || n.digits() < amountMinDigits && !e.derived:
 			return ledgerEntry{}, false, false
 		case e.money == 0:
 			continue
@@ -205,7 +206,7 @@ func (l *numberLedger) markComputed(inputs []conclusionDatasetInput) {
 	var units map[string]int64
 	for i := range l.entries {
 		e := &l.entries[i]
-		if e.kind != ledgerCompute || e.money != 0 || ratePattern.MatchString(e.label) || countName.MatchString(e.label) && !monetaryName.MatchString(e.label) {
+		if e.kind != ledgerCompute || e.money != 0 || e.unstated || ratePattern.MatchString(e.label) || countName.MatchString(e.label) && !monetaryName.MatchString(e.label) {
 			continue
 		}
 		if units == nil {

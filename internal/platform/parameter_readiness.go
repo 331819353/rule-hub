@@ -3,6 +3,8 @@ package platform
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 
@@ -163,7 +165,22 @@ func (rq *request) missingInputProblem(err error, cfg engine.Config, datasetID s
 		}
 	}
 	if len(missing) == 0 {
+		// 绑定的入参都有取值而上游仍拒绝：调用方只会看到上游的原话，日志又没有当时的入参，事后分不清是取值不被接受，
+		// 还是某个没有绑定参数的入参为空。这里记下入参的名称与是否为空，不记录取值。
+		sent, blank := inputPresence(values)
+		slog.Warn("api source rejected the request", "requestId", rq.id, "datasetId", datasetID, "sentInputs", sent, "blankInputs", blank)
 		return err
 	}
 	return issue(422, "PARAMETERS_INCOMPLETE", "请传入参数 "+strings.Join(missing, "；")+"。本次没有取值，接口返回："+rejected.Message, "params")
+}
+
+// inputPresence 按名称列出本次传给接口的入参，并单列其中没有内容的。只返回名称，不含取值。
+func inputPresence(values map[string]any) (sent, blank []string) {
+	for _, path := range slices.Sorted(maps.Keys(values)) {
+		sent = append(sent, inputLabel(path))
+		if !hasInputValue(values[path]) {
+			blank = append(blank, inputLabel(path))
+		}
+	}
+	return sent, blank
 }

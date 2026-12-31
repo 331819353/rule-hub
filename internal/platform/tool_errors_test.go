@@ -41,3 +41,26 @@ func TestQueryErrorsNameTheChoices(t *testing.T) {
 		t.Fatalf("row = %v", row)
 	}
 }
+
+// TestQueryErrorNamesTheOwner 复现拿规则结果表的「行层级」去查原始明细：错误须指出字段在哪个数据集，撰写与复核的查询相同；
+// 任何数据集都没有该字段时不作提示。
+func TestQueryErrorNamesTheOwner(t *testing.T) {
+	h := newRuleConfigMCPHandler(&unitAnalysisJob{inputs: []conclusionDatasetInput{
+		{ID: "d1", Name: "层级与分支判定", Columns: []engine.Column{{Field: "行层级", Label: "行层级", Type: "string"}}, Rows: []body{{"行层级": "大区"}}},
+		{ID: "d2", Name: "原始明细", Columns: []engine.Column{{Field: "level_no", Label: "level_no", Type: "integer"}}, Rows: []body{{"level_no": 1}}},
+	}})
+	for name, query := range map[string]func(json.RawMessage) mcpToolResult{"撰写": h.queryDataset, "复核": h.peekDataset} {
+		for args, want := range map[string]bool{
+			`{"dataset":"d2","select":["行层级"]}`:                                         true,
+			`{"dataset":"d2","filters":[{"field":"行层级","op":"eq","value":"大区"}]}`:       true,
+			`{"dataset":"d2","groupBy":["行层级"],"metrics":[{"op":"count","alias":"n"}]}`: true,
+			`{"dataset":"d2","select":["不存在"]}`:                                         false,
+		} {
+			res := query(json.RawMessage(args))
+			text, _ := res.StructuredContent.(body)["error"].(string)
+			if !res.IsError || !strings.Contains(text, "level_no") || strings.Contains(text, "而在 d1 (层级与分支判定)") != want {
+				t.Errorf("%s %s：%s", name, args, text)
+			}
+		}
+	}
+}

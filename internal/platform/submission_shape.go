@@ -18,6 +18,51 @@ import (
 // citationText 匹配写成文字的引用：d1.3、p1#2、p1 第 2 行。
 var citationText = regexp.MustCompile(`^\s*([dp]\d+)\s*[.#:：]?\s*(?:第\s*)?(\d+)\s*行?\s*$`)
 
+// parseSectionTexts 还原被逐项编码成字符串的板块：["{\"heading\":…}"] 或一个字符串里写了多个板块。
+// 只接受能完整解析成对象的文字，任何一项不能还原就整体放弃，由调用方指出是第几项，不猜测也不丢内容。
+func parseSectionTexts(items []any) (out []any, ok bool) {
+	found := false
+	for _, item := range items {
+		text, isText := item.(string)
+		if !isText {
+			out = append(out, item)
+			continue
+		}
+		text = strings.TrimSpace(text)
+		if !strings.HasPrefix(text, "[") {
+			text = "[" + text + "]"
+		}
+		var parsed []any
+		if decodeNumbers([]byte(text), &parsed) != nil || len(parsed) == 0 {
+			return nil, false
+		}
+		for _, value := range parsed {
+			if _, isSection := value.(map[string]any); !isSection {
+				return nil, false
+			}
+		}
+		out, found = append(out, parsed...), true
+	}
+	return out, found
+}
+
+// submissionShapeFeedback 说明提交参数为什么无法读取。板块写成文字时指明是第几项，笼统的格式说明会让模型原样重交。
+func submissionShapeFeedback(raw json.RawMessage) string {
+	const shape = "请按 { title, sections, references?, tones? } 格式提交有效 JSON。"
+	var args map[string]any
+	if decodeNumbers(raw, &args) != nil {
+		return shape
+	}
+	sections, _ := args["sections"].([]any)
+	for i, section := range sections {
+		if _, ok := section.(map[string]any); !ok {
+			return fmt.Sprintf("sections 的第 %d 项不是板块对象（写成了文字，或其中的 JSON 不完整）。每一项须直接写成对象，不要加引号或转成字符串，"+
+				"例如 {\"heading\":\"标题\",\"designBasis\":\"设计思路原文\",\"layout\":\"bullets\",\"items\":[\"第一条\"]}。%s", i+1, shape)
+		}
+	}
+	return shape
+}
+
 // normalizeSubmission 把提交参数整理成声明的形状；不是 JSON 对象时原样返回，由调用方报告错误。
 // rowCitations 为真时 references 是 {dataset,row}（单元结论），否则是证据编号（主题结论）。
 func normalizeSubmission(raw json.RawMessage, rowCitations bool) json.RawMessage {
@@ -68,6 +113,9 @@ func normalizeSubmission(raw json.RawMessage, rowCitations bool) json.RawMessage
 	args["title"] = text(args["title"])
 	if sections, ok := args["sections"]; ok {
 		items := list(sections)
+		if parsed, ok := parseSectionTexts(items); ok {
+			items, changed = parsed, true
+		}
 		for _, item := range items {
 			section, ok := item.(map[string]any)
 			if !ok {

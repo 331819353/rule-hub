@@ -196,3 +196,68 @@ func TestSectionContentIsLifted(t *testing.T) {
 		t.Fatalf("partial section edit: %q %s", problem, merged)
 	}
 }
+
+// TestEditsCarryDesignBasis 复现「板块与设计思路不符」退回后无法改正：退回说明要求在 designBasis 补摘录，而 edits 的声明没有这个字段，
+// 模型只能反复交「请写 find 与 replace」的无效修改，直到次数用完后带着问题交付。这里走真实提交，只补一处依据即通过。
+func TestEditsCarryDesignBasis(t *testing.T) {
+	items, _ := submissionEditsSchema()["items"].(body)
+	if fields, _ := items["properties"].(body); fields["designBasis"] == nil {
+		t.Fatal("edits must declare designBasis")
+	}
+	if !strings.Contains(editGuide, "designBasis") {
+		t.Fatal("the guide must mention designBasis")
+	}
+	h := newRuleConfigMCPHandler(&unitAnalysisJob{title: "单元", design: "先用一段话说明总体收入，再用表格列出区域明细。",
+		inputs: []conclusionDatasetInput{{ID: "d1", Name: "销售", Rows: []body{{"收入": 100}}}}})
+	submit := func(args string) mcpToolResult {
+		return h.call(context.Background(), "submit_unit_conclusion", json.RawMessage(args))
+	}
+	res := submit(`{"title":"收入概况","sections":[{"heading":"总体","designBasis":"总体情况","layout":"paragraphs","items":["收入 100"]}],"references":[{"dataset":"d1","row":1}]}`)
+	out, _ := res.StructuredContent.(body)
+	if text, _ := out["feedback"].(string); !res.IsError || !strings.Contains(text, "「总体情况」在设计思路中找不到") {
+		t.Fatalf("expected the wrong excerpt to be named: %+v", res)
+	}
+	if res = submit(`{"title":"收入概况","sections":[],"references":[],"edits":[{"section":1,"designBasis":"用一段话说明总体收入"}]}`); res.IsError {
+		t.Fatalf("a corrected basis must be accepted: %+v", res)
+	}
+	if got := h.acceptedReport(); got == nil || got.Sections[0].Items[0] != "收入 100" {
+		t.Fatalf("accepted = %+v", got)
+	}
+}
+
+// TestEditsFindDesignBasisLast 确认依据与标题同文时仍以展示文字为准，不因此判为多处；展示文字没有该片段时才改依据。
+func TestEditsFindDesignBasisLast(t *testing.T) {
+	draft := json.RawMessage(`{"title":"t","sections":[{"heading":"总体收入","designBasis":"总体收入说明","layout":"bullets","items":["x"]}]}`)
+	for edit, want := range map[string]string{
+		`{"find":"总体收入","replace":"收入总览"}`: "收入总览|总体收入说明",
+		`{"find":"收入说明","replace":"情况说明"}`: "总体收入|总体情况说明",
+	} {
+		merged, problem := mergeSubmission(json.RawMessage(`{"edits":[`+edit+`]}`), draft, false)
+		var out struct{ Sections []topicConclusionBlock }
+		if problem != "" || json.Unmarshal(merged, &out) != nil || out.Sections[0].Heading+"|"+out.Sections[0].DesignBasis != want {
+			t.Errorf("%s: %q %s", edit, problem, merged)
+		}
+	}
+}
+
+// TestEditsKeepOneSection 核对修改不会把板块删光：逐个删除全部板块时说明原因并保留上次内容，最后一次提交除外。
+func TestEditsKeepOneSection(t *testing.T) {
+	draft := json.RawMessage(`{"title":"t","sections":[{"heading":"甲","layout":"bullets","items":["一"]}]}`)
+	edits := json.RawMessage(`{"title":"t","sections":[],"edits":[{"section":1,"remove":true}]}`)
+	if _, problem := mergeSubmission(edits, draft, false); !strings.Contains(problem, "删去全部板块") || !strings.Contains(problem, "designBasis") {
+		t.Fatalf("没有说明板块被删光：%s", problem)
+	}
+}
+
+// TestAcceptedCopyOmitsEvidence 复现体积超限：引用的数据行很宽时，平台附上的证据明细使返回内容超过智能体的上限，
+// 已通过核对的结论被退回，而模型写的内容只有几千字。返回给智能体的副本不带明细，平台保存的结论照常保留。
+func TestAcceptedCopyOmitsEvidence(t *testing.T) {
+	h := conversionHandler("10219600", "元")
+	text, ok := submitItems(t, h, "华东收入 1,021.96 万元。")
+	if !ok || strings.Contains(text, `"evidence"`) {
+		t.Fatalf("ok=%v，返回仍带证据明细：%s", ok, text)
+	}
+	if len(h.acceptedReport().Evidence) == 0 {
+		t.Fatal("平台保存的结论应保留证据明细")
+	}
+}

@@ -241,3 +241,30 @@ func TestStrayTopicRefused(t *testing.T) {
 		t.Fatal("units of other branches must not be delivered")
 	}
 }
+
+// TestExcerptMatching 确认摘录只忽略排版符号与繁简差异，不放宽字句；三种不成立的情形分别说明改法。
+func TestExcerptMatching(t *testing.T) {
+	const design = "| 层级 | 输出要求 |\n| 大区 | 逐行输出【大区】→ 收入、同比；只写未达标的 |\n| 产业 | 用一段话说明產業結構 |"
+	for basis, want := range map[string]excerptState{
+		"| 大区 | 逐行输出【大区】→ 收入、同比": excerptFound,
+		"大区：逐行输出大区 - 收入，同比":      excerptFound,   // 省去或换掉表格线、括号与箭头
+		"用一段话说明产业结构":             excerptFound,   // 简体摘录繁体原文
+		"逐行输出大区的收入、同比":           excerptUnknown, // 多一个字
+		"逐行输出各产业":                excerptUnknown,
+		"":                       excerptEmpty,
+		"→":                      excerptEmpty,
+	} {
+		if got := citedSections(design, []topicConclusionBlock{{DesignBasis: basis}})[0]; got != want {
+			t.Errorf("%q: got %d want %d", basis, got, want)
+		}
+	}
+	same := citedSections(design, []topicConclusionBlock{{DesignBasis: "用一段话说明产业结构"}, {DesignBasis: "说明产业结构"}})
+	if same[0] != excerptFound || same[1] != excerptTaken {
+		t.Fatal(same)
+	}
+	for state, want := range map[excerptState]string{excerptEmpty: "没有填写", excerptUnknown: "找不到", excerptTaken: "已被前面的板块引用"} {
+		if !strings.Contains(state.advice("甲"), want) {
+			t.Error(state, state.advice("甲"))
+		}
+	}
+}

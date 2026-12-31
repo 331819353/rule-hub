@@ -14,7 +14,7 @@ import (
 
 // editGuide 附在退回说明之后，告诉智能体怎样只改局部。
 const editGuide = "\n\n上次提交的内容已保留，不要重写整份结论，只提交要改的部分：用 edits 逐条给出，改文字写 {\"find\":\"原文片段\",\"replace\":\"新文字\"}，" +
-	"改一个板块写 {\"section\":板块序号,\"items\":[…]}（表格写 columns 与 rows），没有给出的字段沿用原板块，删除板块写 {\"section\":板块序号,\"remove\":true}。同时 title 照填，sections 与 references 填空数组 []，表示沿用上次的内容。没有列出的内容保持不变；references、context 有改动时才给出新值。"
+	"改一个板块写 {\"section\":板块序号,\"items\":[…]}（表格写 columns 与 rows，补充或更正设计依据写 designBasis），没有给出的字段沿用原板块，删除板块写 {\"section\":板块序号,\"remove\":true}。同时 title 照填，sections 与 references 填空数组 []，表示沿用上次的内容。没有列出的内容保持不变；references、context 有改动时才给出新值。"
 
 // submissionStore 保存一个会话最近一次被退回的提交，自带锁，可被并发的工具请求安全读写。各分组阶段同时撰写，须各用一份。
 // 为 nil 时不保留草稿，退回后仍须提交完整结论。
@@ -111,16 +111,17 @@ func submissionEditsSchema() body {
 		"type":        "array",
 		"description": "仅在提交被退回后使用：只写要改的部分，此时 sections 与 references 填空数组，其余内容沿用上次提交",
 		"items": body{"type": "object", "properties": body{
-			"find":    body{"type": "string", "description": "上次提交中的原文片段，逐字照抄，须足以唯一定位"},
-			"replace": body{"type": "string", "description": "替换后的文字，可含安全行内 HTML；删去片段时填空字符串"},
-			"all":     body{"type": "boolean", "description": "片段出现多次且都要替换时填 true"},
-			"section": body{"type": "integer", "minimum": 1, "description": "板块序号（从 1 开始，按上次提交的顺序）；填最后一个序号加 1 并给出板块字段表示追加"},
-			"heading": body{"type": "string", "description": "修改该板块的标题"},
-			"layout":  body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}, "description": "修改该板块的形式；追加板块时必填"},
-			"items":   body{"type": "array", "items": body{"type": "string"}, "description": "重写该板块的全部条目"},
-			"columns": body{"type": "array", "items": body{"type": "string"}, "description": "重写该板块的表头"},
-			"rows":    body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}, "description": "重写该板块的全部数据行"},
-			"remove":  body{"type": "boolean", "description": "删除该板块"},
+			"find":        body{"type": "string", "description": "上次提交中的原文片段，逐字照抄，须足以唯一定位"},
+			"replace":     body{"type": "string", "description": "替换后的文字，可含安全行内 HTML；删去片段时填空字符串"},
+			"all":         body{"type": "boolean", "description": "片段出现多次且都要替换时填 true"},
+			"section":     body{"type": "integer", "minimum": 1, "description": "板块序号（从 1 开始，按上次提交的顺序）；填最后一个序号加 1 并给出板块字段表示追加"},
+			"heading":     body{"type": "string", "description": "修改该板块的标题"},
+			"designBasis": body{"type": "string", "description": "补充或更正该板块的设计依据：要求它的设计思路原文片段或标题，逐字照抄"},
+			"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}, "description": "修改该板块的形式；追加板块时必填"},
+			"items":       body{"type": "array", "items": body{"type": "string"}, "description": "重写该板块的全部条目"},
+			"columns":     body{"type": "array", "items": body{"type": "string"}, "description": "重写该板块的表头"},
+			"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}, "description": "重写该板块的全部数据行"},
+			"remove":      body{"type": "boolean", "description": "删除该板块"},
 		}},
 	}
 }
@@ -174,6 +175,11 @@ func mergeSubmission(raw, draft json.RawMessage, lenient bool) (merged json.RawM
 	if len(problems) > 0 && !lenient {
 		return nil, "以下修改无法套用，本次提交没有生效：\n- " + strings.Join(problems, "\n- ") + "\n请更正后重新提交全部 edits。"
 	}
+	// 按「找不到依据则删除」逐个删除，可能把板块删光；此时说明原因，否则只会得到「没有可输出的内容」，看不出错在删除。
+	if left, _ := next["sections"].([]any); len(left) == 0 && len(input.Edits) > 0 && !lenient {
+		return nil, "这些修改会删去全部板块，本次提交没有生效，上次提交的内容仍然保留。结论至少要有一个板块：请保留回答设计思路的板块，" +
+			"用 {\"section\":板块序号,\"designBasis\":\"设计思路中的原文\"} 更正它的依据，不要删除。"
+	}
 	out, err := json.Marshal(next)
 	if err != nil {
 		return raw, ""
@@ -219,7 +225,7 @@ func applySubmissionEdits(args map[string]any, edits []submissionEdit) (problems
 				problems = append(problems, label+"："+problem)
 			}
 		case e.Section == 0 || !e.Remove && e.Content == nil:
-			problems = append(problems, label+"：请写 find 与 replace，或 section 与要改的板块字段（items，或 columns 与 rows）、remove")
+			problems = append(problems, label+"：请写 find 与 replace，或 section 与要改的板块字段（heading、designBasis、items，或 columns 与 rows）、remove")
 		case e.Remove:
 			removed = append(removed, e.Section-1)
 		}
@@ -263,8 +269,10 @@ func applySubmissionEdits(args map[string]any, edits []submissionEdit) (problems
 }
 
 // replaceSubmissionText 在标题与各板块的文字中替换片段。出现多处而没有说明全部替换时不猜测，返回原因。
+// 设计依据（designBasis）不展示，只在展示文字中找不到片段时才查找它：依据常与标题同文，一并计数会把原本唯一的片段判成多处，
+// 全部替换时还会改坏依据。
 func replaceSubmissionText(args map[string]any, sections []any, e submissionEdit) string {
-	found := 0
+	found, basis := 0, false
 	// visit 遍历所有可展示的文字；write 为假时只计数，确认唯一后才改动。
 	visit := func(write bool) {
 		text := func(v any) any {
@@ -284,12 +292,18 @@ func replaceSubmissionText(args map[string]any, sections []any, e submissionEdit
 				items[i] = text(items[i])
 			}
 		}
-		if e.Section == 0 {
+		if e.Section == 0 && !basis {
 			args["title"] = text(args["title"])
 		}
 		for i, item := range sections {
 			section, ok := item.(map[string]any)
 			if !ok || e.Section > 0 && i != e.Section-1 {
+				continue
+			}
+			if basis {
+				if section["designBasis"] != nil {
+					section["designBasis"] = text(section["designBasis"])
+				}
 				continue
 			}
 			if section["heading"] != nil {
@@ -304,6 +318,10 @@ func replaceSubmissionText(args map[string]any, sections []any, e submissionEdit
 		}
 	}
 	visit(false)
+	if found == 0 {
+		basis = true
+		visit(false)
+	}
 	switch {
 	case found == 0:
 		return "上次提交中没有「" + truncateRunes(e.Find, 60) + "」，请逐字照抄原文（含行内 HTML）"

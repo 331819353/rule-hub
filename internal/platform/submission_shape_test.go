@@ -119,3 +119,26 @@ func TestLongConclusionIsNotCut(t *testing.T) {
 		t.Fatalf("size issue = %q", got)
 	}
 }
+
+// TestSubmissionSectionTexts 复现主题结论五次因同一解析错误中止：sections 的每一项被编码成字符串。
+// 能完整解析的还原，不能还原的指明是第几项，不丢内容。
+func TestSubmissionSectionTexts(t *testing.T) {
+	for _, raw := range []string{
+		`{"title":"t","sections":["{\"heading\":\"甲\",\"layout\":\"bullets\",\"items\":[\"一\"]}","{\"heading\":\"乙\",\"layout\":\"bullets\",\"items\":[\"二\"]}"]}`,
+		`{"title":"t","sections":["{\"heading\":\"甲\",\"layout\":\"bullets\",\"items\":[\"一\"]},{\"heading\":\"乙\",\"layout\":\"bullets\",\"items\":[\"二\"]}"]}`,
+	} {
+		var got struct {
+			Sections []topicConclusionBlock `json:"sections"`
+		}
+		if err := json.Unmarshal(normalizeSubmission(json.RawMessage(raw), false), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Sections) != 2 || got.Sections[0].Heading != "甲" || got.Sections[1].Items[0] != "二" {
+			t.Fatalf("没有还原：%+v", got.Sections)
+		}
+	}
+	broken := json.RawMessage(`{"title":"t","sections":[{"heading":"甲","layout":"bullets","items":["一"]},"{\"heading\":\"乙\",\"items\":[\"二\""]}`)
+	if text := submissionShapeFeedback(normalizeSubmission(broken, false)); !strings.Contains(text, "第 2 项") {
+		t.Fatalf("没有指明是哪一项：%s", text)
+	}
+}

@@ -76,6 +76,8 @@ type ledgerEntry struct {
 	plain bool
 	// quoted 表示取自单元结论的文字，其单位可能有误，不能证明另一处的单位正确。
 	quoted bool
+	// derived 表示计算结果的单位由换算过程或名称得出；unstated 表示做过换算，但换算后的单位无从得知。
+	derived, unstated bool
 }
 
 // columnMark 是一列数值登记到台账时附带的单位信息。
@@ -395,8 +397,11 @@ func (l *numberLedger) seal() {
 		if e.money == 0 {
 			continue
 		}
-		mixed = mixed || l.magnitude != 0 && l.magnitude != e.money
-		l.magnitude = e.money
+		// 换算结果的单位与来源列不同属于正常情形，不影响数据共同单位的判断，否则差额与合计会失去按单位验算的依据。
+		if !e.derived {
+			mixed = mixed || l.magnitude != 0 && l.magnitude != e.money
+			l.magnitude = e.money
+		}
 		e.abs *= float64(e.money)
 		l.amounts.entries = append(l.amounts.entries, e)
 	}
@@ -451,6 +456,39 @@ func (l *numberLedger) match(n displayedNumber) (ledgerEntry, bool) {
 		}
 	}
 	return ledgerEntry{}, false
+}
+
+// unmarkedAmountHint 说明一笔找不到出处的金额，是否只是把没有登记单位的列按万元读取：4.3 亿元对应存放值 43012.3。
+//
+// 没有登记单位时平台无法判断该列是元还是万元（同一单元常两者并存），因此不放行，只列出原值、两种读法与换算写法，
+// 由智能体按作者说明的口径选定后用 compute 换算，一次改对。没有这样的数值时返回空文本。
+func (l *numberLedger) unmarkedAmountHint(n displayedNumber) string {
+	if !n.amount() || n.scale == 1e4 {
+		return ""
+	}
+	center, half := n.total()
+	center, half = center/1e4, half/1e4
+	var best *ledgerEntry
+	for _, e := range l.between(center-half, center+half) {
+		if e.money != 0 || e.fraction || e.percent || e.quoted || e.abs < 1 || e.kind == ledgerRule || e.kind == ledgerCompute {
+			continue
+		}
+		if best == nil || math.Abs(e.abs-center) < math.Abs(best.abs-center) {
+			best = &e
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	raw := strconv.FormatFloat(best.abs, 'f', -1, 64)
+	convert := raw + " * 10000"
+	if n.scale > 1e4 {
+		convert = raw + " / " + strconv.FormatFloat(n.scale/1e4, 'f', -1, 64)
+	}
+	yuan, _ := amountStyle{}.amountText(best.abs, 2, false)
+	_, unit := amountStyle{}.amountText(best.abs, 2, false)
+	return fmt.Sprintf("数据中有相近的 %s（%s），该列没有登记金额单位。以万元存放时才是 %s，以元存放时是 %s%s；请先确认它就是要写的对象与指标，再按作者说明的单位与量级判断，以万元存放时用 compute 计算 %s 后写入",
+		raw, best.label, n.text, yuan, unit, convert)
 }
 
 // displayedNumber is one number as written in conclusion or rule text.
@@ -647,6 +685,8 @@ type numberFinding struct {
 	Text    string `json:"text"`
 	Context string `json:"context"`
 	Source  string `json:"source,omitempty"`
+	// hint 是找不到出处时给智能体的改法，只用于退回说明，见 unmarkedAmountHint。
+	hint string
 }
 
 // conclusionTexts lists the visible plain text of a report by JSON path.
@@ -742,6 +782,14 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				}
 				continue
 			}
+			// 换算结果的单位不明时不能只凭数字相同放行，说明如何补上单位。
+			if hint := ledger.unstatedConversion(n); hint != "" {
+				finding.hint = hint
+				if len(check.Unmatched) < numberCheckMaxFindings {
+					check.Unmatched = append(check.Unmatched, finding)
+				}
+				continue
+			}
 			source := ""
 			if ledger.countsDatasets(runes, n) {
 				source = "本单元数据集数量"
@@ -762,6 +810,7 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				}
 				continue
 			}
+			finding.hint = ledger.unmarkedAmountHint(n)
 			if len(check.Unmatched) < numberCheckMaxFindings {
 				check.Unmatched = append(check.Unmatched, finding)
 			}
@@ -864,6 +913,9 @@ func (c *numberCheckReport) untracedFeedback(b *strings.Builder) {
 			break
 		}
 		fmt.Fprintf(b, "\n- 「%s」中的 %s", f.Context, f.Text)
+		if f.hint != "" {
+			b.WriteString("：" + f.hint)
+		}
 	}
 	b.WriteString("\n请从加工结果集或查询结果取数；占比、差额、增速、均值等派生数字先用 compute 计算再写入（展示时可四舍五入）；无法溯源的数字请删除或改写后重新提交。")
 }

@@ -113,6 +113,44 @@ func executeMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs)
 // unknownFieldError 识别查询中各处「字段不存在」的错误：select、groupBy、orderBy、metric 与 filters。
 var unknownFieldError = regexp.MustCompile(`unknown (\w+ )?field`)
 
+// unknownFieldName 取出错误中写错的字段名。
+var unknownFieldName = regexp.MustCompile(`unknown (?:\w+ )?field ("(?:[^"\\]|\\.)*")`)
+
+// queryError 在「字段不存在」的错误后指出哪些数据集有这个字段。同一单元的原始明细与规则结果表字段不同，
+// 智能体常拿结果表新增的列（如「行层级」）去查明细；只列本表字段时它无从得知该查哪一个，会换个写法再试。
+func (h *ruleConfigMCPHandler) queryError(ds conclusionDatasetInput, err error) string {
+	text := err.Error()
+	m := unknownFieldName.FindStringSubmatch(text)
+	if m == nil || strings.Contains(text, "in aggregate result") {
+		return text
+	}
+	name, bad := strconv.Unquote(m[1])
+	if bad != nil {
+		return text
+	}
+	var owners []string
+	for _, other := range h.deliverableInputs() {
+		if other.ID == ds.ID {
+			continue
+		}
+		if _, ok := resolveDatasetColumn(other.Columns, other.Rows, name); ok {
+			owners = append(owners, fmt.Sprintf("%s (%s)", other.ID, other.Name))
+		}
+	}
+	if len(owners) == 0 {
+		return text
+	}
+	more := ""
+	if len(owners) > queryFieldOwners {
+		more = fmt.Sprintf(" 等 %d 个", len(owners))
+		owners = owners[:queryFieldOwners]
+	}
+	return fmt.Sprintf("%s。字段「%s」不在 %s，而在 %s%s：需要它时请改查该数据集，否则去掉这个字段", text, name, ds.ID, strings.Join(owners, "、"), more)
+}
+
+// queryFieldOwners 是字段写错时最多列出的数据集数。
+const queryFieldOwners = 5
+
 // runMCPDatasetQuery 执行查询本身，错误只说明哪一处不成立。
 func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (body, error) {
 	if len(args.GroupBy) > mcpMaxGroupByFields {

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -224,7 +225,8 @@ func (s *Server) workAgentJob(ctx context.Context, purpose string) error {
 	r = r.WithContext(context.WithValue(r.Context(), piRequestIDKey{}, id))
 	r.Header.Set("Content-Type", "application/json")
 	started := time.Now()
-	_, err = s.externalTopicKey(&request{r: r, id: id, w: &jobResponse{header: make(http.Header)}, agentJob: &j}, j.keyID, j.tokenVersion)
+	rq := &request{r: r, id: id, w: &jobResponse{header: make(http.Header)}, agentJob: &j}
+	_, err = s.externalTopicKey(rq, j.keyID, j.tokenVersion)
 	if err == nil {
 		slog.Info("Agent job completed", "jobId", j.id, "requestId", id, "durationMs", time.Since(started).Milliseconds())
 		return nil
@@ -236,10 +238,49 @@ func (s *Server) workAgentJob(ctx context.Context, purpose string) error {
 	if p.Status == 429 {
 		_, err = s.store.db.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='queued',available_at=now()+interval '5 seconds' WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, j.id, j.attempt)
 	} else {
-		slog.Warn("Agent job failed", "jobId", j.id, "requestId", id, "errorCode", p.Code, "durationMs", time.Since(started).Milliseconds())
+		slog.Warn("Agent job failed", append(jobFailureLog(&j, rq.stage, err, p), "requestId", id, "durationMs", time.Since(started).Milliseconds())...)
 		_, err = s.store.db.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='failed',error_code=$3,error_message=$4,payload='{}'::jsonb WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, j.id, j.attempt, p.Code, p.Message)
 	}
 	return err
+}
+
+// jobFailureLog 返回后台任务失败日志的排查字段：哪个主题的哪项操作、在哪个阶段、因为什么失败。
+// 平台生成成品的任务不写调用日志，任务行又会过期清理，只记错误码时事后无从追查。
+//
+// 只取任务标识与错误说明，不含请求参数（payload）、凭据编号与令牌；说明中的地址与凭据写法由 logSafeText 去除。
+func jobFailureLog(j *agentJob, stage string, err error, p *problem) []any {
+	stage, message, detail := callFailure(stage, err, p)
+	out := []any{"jobId", j.id, "topic", j.topic, "operation", j.operation, "serviceCode", j.serviceCode, "serviceVersion", j.version, "purpose", j.purpose,
+		"stage", stage, "status", p.Status, "errorCode", p.Code, "message", logSafeText(message)}
+	if p.Field != "" {
+		out = append(out, "field", p.Field)
+	}
+	if p.SectionCode != "" {
+		out = append(out, "sectionCode", p.SectionCode)
+	}
+	if text, ok := detail.(string); ok {
+		out = append(out, "detail", logSafeText(text))
+	}
+	return out
+}
+
+var (
+	// logURLQuery 匹配地址中的查询串，其中可能带有令牌与业务参数。
+	logURLQuery = regexp.MustCompile(`(\w+://[^\s"'?#]*)[?#][^\s"']*`)
+	// logURLUser 匹配地址中的账号密码。
+	logURLUser = regexp.MustCompile(`(\w+://)[^\s"'/@]+@`)
+	// logSecret 匹配「名称=值」或「名称: 值」写法的凭据，包括 Authorization 头。
+	logSecret = regexp.MustCompile(`(?i)([\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|credential)["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|(?:bearer |basic )?[^\s"',;&]+)`)
+	// logBearer 匹配单独出现的令牌。
+	logBearer = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}`)
+)
+
+// logSafeText 去除错误说明中的凭据与地址参数并限制长度，供写入服务日志。底层驱动与 HTTP 客户端的错误会带上完整地址。
+func logSafeText(text string) string {
+	text = logURLUser.ReplaceAllString(text, "${1}***@")
+	text = logURLQuery.ReplaceAllString(text, "${1}?***")
+	text = logSecret.ReplaceAllString(text, "${1}***")
+	return clipLogText(logBearer.ReplaceAllString(text, "${1} ***"))
 }
 
 type jobResponse struct{ header http.Header }

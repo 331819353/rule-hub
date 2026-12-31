@@ -174,7 +174,7 @@ func (h *ruleConfigMCPHandler) recordWaivers(waivers []processingWaiver) (notes 
 func (h *ruleConfigMCPHandler) logGate(ctx context.Context, outcome string, failures []verificationIssue) {
 	items := make([]string, 0, len(failures))
 	for _, f := range failures {
-		items = append(items, strings.TrimRight(strings.Join([]string{f.Code, f.RuleRef, f.Dataset, f.Assertion}, ":"), ":"))
+		items = append(items, strings.TrimRight(strings.Join([]string{f.Code, f.RuleRef, f.Dataset, f.Assertion, f.shape}, ":"), ":"))
 	}
 	slog.WarnContext(ctx, "unit submission gate", "request_id", h.job.requestID, "stage", h.stage, "outcome", outcome,
 		"failures", len(failures), "items", strings.Join(items[:min(len(items), 20)], " "))

@@ -254,19 +254,17 @@ func TestConcurrentBatchComputeKeepsIDsAndValuesApart(t *testing.T) {
 	for range computeMaxItems {
 		items = append(items, body{"label": "x", "expr": "1"})
 	}
-	for {
-		if r := callTool(t, g1, "compute", body{"items": items}); r.IsError {
-			// 这一组已有 22 项，四次之后为 422 项，退回说明须给出剩余的名额。
-			if text := fmt.Sprint(r.StructuredContent); !strings.Contains(text, "本阶段已有 422 项") || !strings.Contains(text, "最多还能新增 78 项") {
-				t.Fatalf("unexpected error: %+v", r.StructuredContent)
-			}
-			break
-		}
+	// 这一组已有 22 项，四次之后为 422 项，剩余 78 个名额。
+	for range 4 {
+		okBody(t, callTool(t, g1, "compute", body{"items": items}))
+	}
+	// 复现放不下时整批退回、模型反复重交直到停滞：现在照算前 78 项，点名其余的项，并说明名额已用完。
+	items[78]["label"] = "放不下的第一项"
+	partial := okBody(t, callTool(t, g1, "compute", body{"items": items[:80]}))
+	if hint := partial["hint"].(string); len(partial["results"].([]body)) != 78 || !strings.Contains(hint, "前 78 项已计算并保存，其余 2 项没有计算：「放不下的第一项」、「x」") || !strings.Contains(hint, "名额已用完") {
+		t.Fatalf("应算完剩余名额：%+v", partial)
 	}
 	// 名额用满后改为要求直接提交。
-	if r := callTool(t, g1, "compute", body{"items": items[:78]}); r.IsError {
-		t.Fatalf("剩余名额应可用完：%+v", r.StructuredContent)
-	}
 	if r := callTool(t, g1, "compute", body{"items": items[:1]}); !r.IsError || !strings.Contains(fmt.Sprint(r.StructuredContent), "不能再新增计算") {
 		t.Fatalf("名额用满后的说明：%+v", r.StructuredContent)
 	}

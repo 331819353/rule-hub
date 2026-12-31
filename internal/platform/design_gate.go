@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // 结论章节须严格遵守设计思路：作者写明要哪些内容时，多出或缺少章节都退回修改，分析单元与分析主题共用。
@@ -179,6 +180,19 @@ func designKey(text string) string {
 	}, stripConclusionInlineHTML(text))
 }
 
+// excerptKey 是核对摘录用的写法：只留文字与数字，繁体统一为简体。
+//
+// 设计思路多用表格、箭头、书名号与占位括号排版（| → 【】 {} -），模型摘录时常省去或换掉这些符号，按原样比较会把照抄原文的
+// 摘录判成没有依据。这里只忽略符号，不放宽字句：多写、少写或改写一个字仍然找不到。
+func excerptKey(text string) string {
+	return simplify(strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return r
+		}
+		return -1
+	}, stripConclusionInlineHTML(text)))
+}
+
 // match 找出每个章节对应的标题序号，没有对应或重复时为 -1。标题以结论标题或 designBasis 匹配，
 // 因此繁体的标题改写为简体后仍能对应。
 func (r designRule) match(sections []topicConclusionBlock) []int {
@@ -231,22 +245,50 @@ func (r designRule) problems(design string, sections []topicConclusionBlock) []s
 			out = append(out, fmt.Sprintf("设计思路限定 %d 个板块，本次提交了 %d 个", r.Count, len(sections)))
 		}
 	case r.Cited:
-		for i, ok := range citedSections(design, sections) {
-			if section := sections[i]; !ok {
-				out = append(out, sectionName(section.Heading, i)+"没有对应的设计思路要求：请在 designBasis 逐字摘录要求它的原文（不能与其他板块相同），找不到则删除这个板块或并入所属板块")
+		for i, state := range citedSections(design, sections) {
+			if state != excerptFound {
+				out = append(out, sectionName(sections[i].Heading, i)+"没有对应的设计思路要求："+state.advice(sections[i].DesignBasis))
 			}
 		}
 	}
 	return out
 }
 
+// excerptState 是一个板块的摘录核对结果。
+type excerptState int
+
+const (
+	// excerptFound 表示在设计思路中找到了未被其他板块引用的原文。
+	excerptFound excerptState = iota
+	// excerptEmpty 表示没有填写摘录，或短到无法定位。
+	excerptEmpty
+	// excerptUnknown 表示设计思路中没有这段文字。
+	excerptUnknown
+	// excerptTaken 表示原文存在，但已被前面的板块引用。
+	excerptTaken
+)
+
+// advice 说明摘录为什么不成立以及怎样改。三种情形的改法不同，合成一句时模型往往原样重交，直到退回次数用完。
+func (s excerptState) advice(basis string) string {
+	const drop = "；设计思路确实没有要求它时，删除这个板块或并入所属板块"
+	quoted := "「" + truncateRunes(strings.TrimSpace(basis), 60) + "」"
+	switch s {
+	case excerptEmpty:
+		return "没有填写 designBasis，请逐字摘录要求它的一段原文" + drop
+	case excerptTaken:
+		return "designBasis " + quoted + "已被前面的板块引用，请改为摘录只要求这个板块的那一段原文；两个板块回答的是同一处要求时，合并为一个板块"
+	default:
+		return "designBasis " + quoted + "在设计思路中找不到，请逐字照抄一段连续的原文，不要概括、改写或拼接多处" + drop
+	}
+}
+
 // citedSections 逐个判断板块的 designBasis 能否在设计思路中找到各自对应的原文。
-func citedSections(design string, sections []topicConclusionBlock) []bool {
-	text := designKey(design)
+func citedSections(design string, sections []topicConclusionBlock) []excerptState {
+	text := excerptKey(design)
 	taken := make([]bool, len(text))
-	out := make([]bool, len(sections))
+	out := make([]excerptState, len(sections))
 	for i, section := range sections {
-		out[i] = claimExcerpt(text, designKey(section.DesignBasis), taken)
+		out[i] = claimExcerpt(text, excerptKey(section.DesignBasis), taken)
 	}
 	return out
 }
@@ -264,7 +306,7 @@ func (r designRule) straySections(design string, sections []topicConclusionBlock
 	cited := citedSections(design, whole)
 	for i, at := range owner {
 		heading := simplify(designKey(whole[at].Heading))
-		out[i] = !cited[at] && heading != "" && !strings.Contains(heading, "对象行") && !isLayoutHeading(whole[at].Heading)
+		out[i] = cited[at] != excerptFound && heading != "" && !strings.Contains(heading, "对象行") && !isLayoutHeading(whole[at].Heading)
 	}
 	return out
 }
@@ -296,26 +338,28 @@ func (report *topicConclusionReport) dropStraySections(design string) bool {
 // strayFeedback 说明整份结论都是自拟分节、不能交付的原因与改法。
 const strayFeedback = "结论全部是自拟的分节，与设计思路不符，不能交付。设计思路禁止输出标题：请删除这些分节，只按设计思路规定的顺序写出命中分支要求的对象行或段落，heading 一律留空，并在 designBasis 逐字摘录要求它的原文，然后重新提交完整结论。"
 
-// claimExcerpt 在 text 中找到一处未被其他章节引用的摘录并占用；摘录过短或找不到时返回假。
-func claimExcerpt(text, excerpt string, taken []bool) bool {
+// claimExcerpt 在 text 中找到一处未被其他章节引用的摘录并占用；找不到、过短或已被占用时返回相应的原因。
+func claimExcerpt(text, excerpt string, taken []bool) excerptState {
 	if len([]rune(excerpt)) < 2 {
-		return false
+		return excerptEmpty
 	}
+	state := excerptUnknown
 	for from := 0; from < len(text); {
 		at := strings.Index(text[from:], excerpt)
 		if at < 0 {
-			return false
+			break
 		}
 		start, end := from+at, from+at+len(excerpt)
 		if !slices.Contains(taken[start:end], true) {
 			for i := start; i < end; i++ {
 				taken[i] = true
 			}
-			return true
+			return excerptFound
 		}
+		state = excerptTaken
 		from = end
 	}
-	return false
+	return state
 }
 
 // applyDesignRule 核对一次提交的章节。rejections 为已退回次数，final 表示最后一次提交机会。
