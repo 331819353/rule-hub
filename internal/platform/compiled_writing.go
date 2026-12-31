@@ -133,7 +133,7 @@ func (h *ruleConfigMCPHandler) settleUnit(ctx context.Context, report *topicConc
 	next.Trimmed = trim.count
 	before, after := reportLength(report), reportLength(next)
 	kept := clean && after*2 >= before && len(unverifiedReasons(next)) == 0
-	slog.WarnContext(ctx, "unit conclusion trimmed", "unit", h.job.title, "removed", trim.count, "sections", len(next.Sections), "before", before, "after", after, "clean", clean, "kept", kept)
+	slog.WarnContext(ctx, "unit conclusion trimmed", "unit", h.job.title, "removed", trim.count, "sections", len(next.Sections), "before", before, "after", after, "clean", clean, "kept", kept, "reasons", strings.Join(trim.reasons, " "))
 	if !kept {
 		return report
 	}

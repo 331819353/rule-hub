@@ -271,7 +271,7 @@ func (h *analysisTopicMCPHandler) settle(ctx context.Context, report *topicConcl
 	}
 	next.Trimmed = trim.count
 	if trim.count > 0 {
-		slog.WarnContext(ctx, "topic conclusion trimmed", "topic", h.title, "removed", trim.count, "sections", len(next.Sections), "clean", clean)
+		slog.WarnContext(ctx, "topic conclusion trimmed", "topic", h.title, "removed", trim.count, "sections", len(next.Sections), "clean", clean, "reasons", strings.Join(trim.reasons, " "))
 	}
 	return next
 }
@@ -294,6 +294,7 @@ type reportTrimmer struct {
 	titles  []string        // 设计思路声明的板块标题，不能清空
 	touched map[string]bool // 有单元格被清空的行，以及整个清空的板块
 	count   int             // 删去的处数
+	reasons []string        // 各处删减的原因类别与写法，不含数值，只写入日志
 }
 
 // numbers 反复核对数字并删去没有依据的句子、单元格、标题或表格，直到其余数字全部有依据；核对结果写入结论。
@@ -317,7 +318,12 @@ func (t *reportTrimmer) numbers(h *ruleConfigMCPHandler) bool {
 				return f.Text != "" && strings.Contains(strings.Join(strings.Fields(sentence), ""), strings.Join(strings.Fields(f.Text), ""))
 			}
 			// 先找单独核对也有问题的句子；问题依赖上下文时，改为删去出现该数字的句子。
-			changed = t.drop(f.Path, func(sentence string) bool { return mentions(sentence) && h.faultySentence(sentence) }, mentions) || changed
+			if t.drop(f.Path, func(sentence string) bool { return mentions(sentence) && h.faultySentence(sentence) }, mentions) {
+				changed = true
+			}
+		}
+		if changed {
+			t.reasons = append(t.reasons, findingForms(check)...)
 		}
 		if !changed {
 			break

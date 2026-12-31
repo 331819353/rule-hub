@@ -324,12 +324,62 @@ func replaceSubmissionText(args map[string]any, sections []any, e submissionEdit
 	}
 	switch {
 	case found == 0:
-		return "上次提交中没有「" + truncateRunes(e.Find, 60) + "」，请逐字照抄原文（含行内 HTML）"
+		problem := "上次提交中没有「" + truncateRunes(e.Find, 60) + "」，请逐字照抄原文（含行内 HTML）"
+		if near := nearestSubmissionText(args, sections, e); near != "" {
+			problem += "。最接近的原文是「" + truncateRunes(near, 160) + "」：find 写这里现有的文字，replace 写改后的文字"
+		}
+		return problem
 	case found > 1 && !e.All:
 		return fmt.Sprintf("「%s」出现 %d 次，请照抄更长的片段、用 section 指明板块，或填 all=true 全部替换", truncateRunes(e.Find, 60), found)
 	}
 	visit(true)
 	return ""
+}
+
+// nearestOverlap 是认定两段文字指同一处所需的最少连续相同字数。
+const nearestOverlap = 6
+
+// nearestSubmissionText 找出与 find 连续相同字数最多的一段展示文字。模型常把改后的文字当作原文填进 find，
+// 只说「没有这段文字」时会原样重交；直接给出现有原文即可照抄。没有足够接近的文字时返回空文本。
+func nearestSubmissionText(args map[string]any, sections []any, e submissionEdit) string {
+	find := []rune(truncateRunes(e.Find, 200))
+	best, most := "", nearestOverlap-1
+	consider := func(v any) {
+		text, _ := v.(string)
+		row := make([]int, len(find)+1)
+		for _, r := range text {
+			// 从后往前更新，row[j] 是以当前字与 find 第 j 字结尾的连续相同字数。
+			for j := len(find); j > 0; j-- {
+				if find[j-1] != r {
+					row[j] = 0
+				} else if row[j] = row[j-1] + 1; row[j] > most {
+					best, most = text, row[j]
+				}
+			}
+		}
+	}
+	each := func(v any) {
+		items, _ := v.([]any)
+		for _, item := range items {
+			consider(item)
+		}
+	}
+	if e.Section == 0 {
+		consider(args["title"])
+	}
+	for i, item := range sections {
+		section, ok := item.(map[string]any)
+		if !ok || e.Section > 0 && i != e.Section-1 {
+			continue
+		}
+		consider(section["heading"])
+		each(section["items"])
+		rows, _ := section["rows"].([]any)
+		for _, row := range rows {
+			each(row)
+		}
+	}
+	return best
 }
 
 // submissionDraft 从被退回的提交中取出可供局部修改的草稿；内容残缺、无法作为修改基础时返回 nil。

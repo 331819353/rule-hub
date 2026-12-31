@@ -1463,6 +1463,12 @@ func (h *ruleConfigMCPHandler) recordQuery(ds conclusionDatasetInput, res body) 
 			l.entries = l.entries[:counts]
 			l.addColumnRows(rows, ds.Rows, append(slices.Clone(ds.Columns), units...), ledgerQuery, prefix)
 		}
+		// 自拟的汇总别名在不同查询中可指不同指标，只在本次查询内视为同一列。
+		for i := range l.entries {
+			if c := l.entries[i].column; c != nil && !slices.ContainsFunc(ds.Columns, func(d engine.Column) bool { return d.Field == c.field }) {
+				c.table = ""
+			}
+		}
 	}
 	h.mu.Lock()
 	// 每次查询至多返回 mcpQueryMaxLimit 行，总量受会话轮数限制；智能体亲眼看到的数字不能丢弃。
@@ -1665,6 +1671,10 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		values[id], added[id] = v, v
 		units[id] = ledger.expressionUnit(node, values, units, label)
 		computed := computedEntry(v, id, label, units[id])
+		for i := range computed {
+			// 写明单位的换算同时表明来源列的口径，同列、同行的其余金额据此核对。
+			computed[i].reading = readingOf(node, units[id], computed[i].money)
+		}
 		entries = append(entries, computed...)
 		result := body{"id": id, "label": label, "value": formatRatValue(v)}
 		// 返回换算后的单位，智能体据此书写；单位不明时说明须在名称中写明。

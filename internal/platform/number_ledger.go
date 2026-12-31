@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/big"
@@ -78,6 +79,10 @@ type ledgerEntry struct {
 	quoted bool
 	// derived 表示计算结果的单位由换算过程或名称得出；unstated 表示做过换算，但换算后的单位无从得知。
 	derived, unstated bool
+	// column 与 row 说明单元格取自哪一列、哪一行，非单元格为空；reading 是换算项表明的来源口径，见 shared_reading.go。
+	column  *cellColumn
+	row     int
+	reading *amountReading
 }
 
 // columnMark 是一列数值登记到台账时附带的单位信息。
@@ -117,6 +122,8 @@ type numberLedger struct {
 	// amounts 收录单位已知的金额，取值折合为元，封存时生成；magnitude 是这些金额共同的单位，不一致时为 0。
 	amounts   *numberLedger
 	magnitude int64
+	// shared 是各列、各行已由换算写明的口径，封存时生成。
+	shared *statedReadings
 	// dropped 是因台账已满而没有登记的数字个数。不为 0 时正确的数字也可能找不到出处，须写入日志。
 	dropped int
 	// datasets 是单元实际纳入的数据集数量，只用于核对「12 个数据集」这种写法，不作为其他数字的出处。
@@ -168,11 +175,24 @@ func (l *numberLedger) addColumnRows(rows, shape []body, columns []engine.Column
 	for _, c := range columns {
 		labels[c.Field] = c.Label
 	}
+	from := len(l.entries)
 	l.addMarkedRows(rows, labels, columnMarks(shape, columns), kind, prefix)
+	// 补上所在列的登记单位与数据集。同一数据集的样例、查询与完整结果只差前后缀，去掉后视为同一份数据。
+	units := map[string]string{}
+	for _, c := range columns {
+		units[c.Field] = strings.TrimSpace(c.Unit)
+	}
+	table := strings.TrimSuffix(strings.TrimPrefix(prefix, "查询 "), "样例")
+	for i := from; i < len(l.entries); i++ {
+		if c := l.entries[i].column; c != nil {
+			c.table, c.unit = table, units[c.field]
+		}
+	}
 }
 
 // addMarkedRows 登记各行的数值单元格；marks 是各列的单位信息，供核对百分数与金额单位。
 func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, marks map[string]columnMark, kind, prefix string) {
+	block, cells := new(int), map[string]*cellColumn{}
 	for i, row := range rows {
 		for field, v := range row {
 			if field == "_src" || field == "_row" {
@@ -185,7 +205,10 @@ func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, mark
 			before := len(l.entries)
 			l.addValue(v, kind, fmt.Sprintf("%s 第 %d 行「%s」", prefix, i+1, name))
 			if len(l.entries) > before {
-				l.entries[before].cell = true
+				if cells[field] == nil {
+					cells[field] = &cellColumn{field: field, name: field + " " + name, block: block}
+				}
+				l.entries[before].cell, l.entries[before].column, l.entries[before].row = true, cells[field], i
 				l.mark(before, marks[field])
 			}
 		}
@@ -409,6 +432,7 @@ func (l *numberLedger) seal() {
 		l.magnitude = 0
 	}
 	slices.SortStableFunc(l.amounts.entries, func(a, b ledgerEntry) int { return cmpFloat(a.abs, b.abs) })
+	l.shareUnits()
 }
 
 // lowerBound 返回第一个不小于 lo 的条目位置。
@@ -458,13 +482,10 @@ func (l *numberLedger) match(n displayedNumber) (ledgerEntry, bool) {
 	return ledgerEntry{}, false
 }
 
-// unmarkedAmountHint 说明一笔找不到出处的金额，是否只是把没有登记单位的列按万元读取：4.3 亿元对应存放值 43012.3。
-//
-// 没有登记单位时平台无法判断该列是元还是万元（同一单元常两者并存），因此不放行，只列出原值、两种读法与换算写法，
-// 由智能体按作者说明的口径选定后用 compute 换算，一次改对。没有这样的数值时返回空文本。
-func (l *numberLedger) unmarkedAmountHint(n displayedNumber) string {
+// unmarkedAmount 查找一笔没有出处的金额是否只是把没有登记单位的列按万元读取：4.3 亿元对应存放值 43012.3。没有时返回 nil。
+func (l *numberLedger) unmarkedAmount(n displayedNumber) *ledgerEntry {
 	if !n.amount() || n.scale == 1e4 {
-		return ""
+		return nil
 	}
 	center, half := n.total()
 	center, half = center/1e4, half/1e4
@@ -473,22 +494,28 @@ func (l *numberLedger) unmarkedAmountHint(n displayedNumber) string {
 		if e.money != 0 || e.fraction || e.percent || e.quoted || e.abs < 1 || e.kind == ledgerRule || e.kind == ledgerCompute {
 			continue
 		}
-		if best == nil || math.Abs(e.abs-center) < math.Abs(best.abs-center) {
+		if best == nil || math.Abs(e.abs-center) < math.Abs(best.abs-center) || e.abs == best.abs && best.column == nil {
 			best = &e
 		}
 	}
-	if best == nil {
-		return ""
-	}
+	return best
+}
+
+// unmarkedAmountHint 说明 unmarkedAmount 找到的原值、两种读法与换算写法。
+//
+// 没有登记单位时平台无法判断该列是元还是万元（同一单元常两者并存），因此不放行，由智能体按作者说明的口径选定。
+// 只写「换算后写入」时，模型常不调用 compute 就原样重交，因此给出可以照抄的计算项，并说明文字正确时不必改动。
+func unmarkedAmountHint(n displayedNumber, best *ledgerEntry) string {
 	raw := strconv.FormatFloat(best.abs, 'f', -1, 64)
 	convert := raw + " * 10000"
 	if n.scale > 1e4 {
 		convert = raw + " / " + strconv.FormatFloat(n.scale/1e4, 'f', -1, 64)
 	}
+	name := "指标名称（" + cmp.Or(moneyUnitNames[int64(n.scale)], "万亿元") + "）"
 	yuan, _ := amountStyle{}.amountText(best.abs, 2, false)
 	_, unit := amountStyle{}.amountText(best.abs, 2, false)
-	return fmt.Sprintf("数据中有相近的 %s（%s），该列没有登记金额单位。以万元存放时才是 %s，以元存放时是 %s%s；请先确认它就是要写的对象与指标，再按作者说明的单位与量级判断，以万元存放时用 compute 计算 %s 后写入",
-		raw, best.label, n.text, yuan, unit, convert)
+	return fmt.Sprintf("数据中有相近的 %s（%s），该列没有登记金额单位。以万元存放时才是 %s，以元存放时是 %s%s；请先确认它就是要写的对象与指标，再按作者说明的单位与量级判断，以万元存放时先调用 compute 计算 {\"label\":\"%s\",\"expr\":\"%s\"}，算出后这处文字可以保持不变；没有计算就重交仍会退回",
+		raw, best.label, n.text, yuan, unit, name, convert)
 }
 
 // displayedNumber is one number as written in conclusion or rule text.
@@ -687,6 +714,8 @@ type numberFinding struct {
 	Source  string `json:"source,omitempty"`
 	// hint 是找不到出处时给智能体的改法，只用于退回说明，见 unmarkedAmountHint。
 	hint string
+	// reason 与 column 是找不到出处的原因类别与来源列名，只写入日志。
+	reason, column string
 }
 
 // conclusionTexts lists the visible plain text of a report by JSON path.
@@ -782,9 +811,18 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				}
 				continue
 			}
+			if e, ok := ledger.misreadAmount(n); ok {
+				check.Matched++
+				check.Status = numberCheckUnmatched
+				finding.Source = amountConflictNote(n, e, ledger.style)
+				if len(check.Misattributed) < numberCheckMaxFindings {
+					check.Misattributed = append(check.Misattributed, finding)
+				}
+				continue
+			}
 			// 换算结果的单位不明时不能只凭数字相同放行，说明如何补上单位。
 			if hint := ledger.unstatedConversion(n); hint != "" {
-				finding.hint = hint
+				finding.hint, finding.reason = hint, "unstated_conversion"
 				if len(check.Unmatched) < numberCheckMaxFindings {
 					check.Unmatched = append(check.Unmatched, finding)
 				}
@@ -794,6 +832,8 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 			if ledger.countsDatasets(runes, n) {
 				source = "本单元数据集数量"
 			} else if e, ok := ledger.match(n); ok {
+				source = e.label
+			} else if e, ok := ledger.sharedReading(n); ok {
 				source = e.label
 			} else if ledger.prove != nil && !isCell {
 				// 金额单位已知时按该单位验算推算值，单位写错的差额、合计不能通过。
@@ -810,7 +850,12 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				}
 				continue
 			}
-			finding.hint = ledger.unmarkedAmountHint(n)
+			if e := ledger.unmarkedAmount(n); e != nil {
+				finding.hint, finding.reason = unmarkedAmountHint(n, e), "unregistered_unit"
+				if e.column != nil {
+					finding.column = e.column.name
+				}
+			}
 			if len(check.Unmatched) < numberCheckMaxFindings {
 				check.Unmatched = append(check.Unmatched, finding)
 			}
