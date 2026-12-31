@@ -477,53 +477,6 @@ export function Select({ label, hint, children, ...props }: React.SelectHTMLAttr
 
 export const FormValidityContext = createContext<(id: string, invalid: boolean) => void>(() => {})
 
-export function JsonField({ label, value, onChange, readOnly, kind = 'array', optional = false }: { label: string; value: unknown; onChange: (value: unknown) => void; readOnly?: boolean; kind?: 'array' | 'object'; optional?: boolean }) {
-  const serialized = value === undefined && optional ? '' : JSON.stringify(value ?? (kind === 'array' ? [] : {}), null, 2)
-  const [text, setText] = useState(serialized)
-  const [error, setError] = useState('')
-  const id = useId()
-  const report = useContext(FormValidityContext)
-  useEffect(() => {
-    report(id, !!error)
-    return () => report(id, false)
-  }, [id, report, error])
-  // A template, restore, or external refresh may replace this section.
-  useEffect(() => {
-    setText(current => {
-      try {
-        if (JSON.stringify(JSON.parse(current), null, 2) === serialized) return current
-      } catch {
-        // Invalid text remains until the value is intentionally replaced.
-      }
-      return serialized
-    })
-    setError('')
-  }, [serialized])
-  return <label className="field json-field"><span>{label}</span>
-    <textarea spellCheck={false} rows={Math.min(16, Math.max(4, text.split('\n').length))} aria-invalid={!!error} aria-describedby={error ? id + '-error' : undefined}
-      className="monospace" value={text} readOnly={readOnly}
-      onChange={event => {
-        const next = event.target.value
-        setText(next)
-        if (optional && !next.trim()) {
-          setError('')
-          onChange(undefined)
-          return
-        }
-        try {
-          const result: unknown = JSON.parse(next)
-          const valid = kind === 'array' ? Array.isArray(result) : !!result && typeof result === 'object' && !Array.isArray(result)
-          if (!valid) throw new Error()
-          setError('')
-          onChange(result)
-        } catch {
-          setError(kind === 'array' ? '请输入有效的 JSON 数组。' : '请输入有效的 JSON 对象。')
-        }
-      }} />
-    {error && <small id={id + '-error'} className="field-error">{error}</small>}
-  </label>
-}
-
 export function InfoPairs({ rows }: { rows: [string, ReactNode][] }) {
   return <dl className="info-pairs">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
 }

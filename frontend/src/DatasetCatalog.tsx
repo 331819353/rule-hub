@@ -529,8 +529,7 @@ export function DatasetCatalog(props: CenterProps) {
         await admin(path+'/'+id,{method:'PATCH',csrf,body:changes}); result.reload()
       } : undefined}/>
       <Card icon={Table2} title="业务字段" subtitle={'数据字段 · '+a.fields.length}
-        help={editable ? '字段、单位、说明、对外参数和过滤条件会影响数据，点“编辑”修改后保存为新修订。' : undefined}
-        actions={editable && link(href+'?edit='+id,'编辑')}><TableScroll label="数据字段"><table className="business-fields-table"><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
+        help={editable ? '字段、单位、说明、对外参数和过滤条件会影响数据，点页面右上角的“编辑”修改后保存为新修订。' : undefined}><TableScroll label="数据字段"><table className="business-fields-table"><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
         {a.fields.map((f,i)=><tr key={f.id}><td>{f.name}</td><td>{f.id}</td><td>{a.table.fields?.[i]?.type}</td><td>{f.unit||'—'}</td><td>{f.description||'—'}</td></tr>)}
       </tbody></table></TableScroll></Card>
       {a.sql && <SQLParameters parameters={a.sql.parameters} filters={a.sql.filters}/>}
@@ -556,10 +555,10 @@ export function DatasetCatalog(props: CenterProps) {
       <SearchInput label="搜索数据集" placeholder="名称、编码、来源或标签" value={search} onChange={e=>setSearch(e.target.value)}/>
       <Select label="类型" value={kind} onChange={e=>setKind(e.target.value)}><option value="">全部类型</option>{Object.entries(kinds).map(([k,v])=><option value={k} key={k}>{v}</option>)}</Select>
       <label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/> 历史修订</label></>}>
-      {rows.length?<TableScroll label="数据集"><table className="dataset-catalog-table"><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th><th>操作</th></tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available,editable})=><tr key={a.table.tableId}>
+      {rows.length?<TableScroll label="数据集"><table className="dataset-catalog-table"><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th>{write&&<th>操作</th>}</tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available,editable})=><tr key={a.table.tableId}>
         <td>{link(href+'?id='+a.table.tableId,a.name)}<small className="subline">{[a.code,a.category,a.tags].filter(Boolean).join(' · ')}</small></td>
         <td>{sourceName}<small className="subline">{a.kind==='sql'?'SQL 语句':parentNames.join('、')}</small></td><td><Badge tone={available?'primary':'warning'}>{available?kinds[a.kind]:'上游不可用'}</Badge></td>
-        <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td><td><div className="actions">{link(href+'?id='+a.table.tableId,'详情与预览')}{write&&editable&&latest(a)&&a.kind!=='processed'&&link(href+'?edit='+a.table.tableId,'编辑')}{available&&write&&link(href+'?parent='+a.table.tableId,'定制')}</div></td>
+        <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td>{write&&<td><div className="actions">{write&&editable&&latest(a)&&a.kind!=='processed'&&link(href+'?edit='+a.table.tableId,'编辑')}{available&&link(href+'?parent='+a.table.tableId,'定制')}</div></td>}
       </tr>)}</tbody></table></TableScroll>:<Empty kind={entries.length?'filter':'empty'}>{entries.length?'没有匹配的数据集。':write?'还没有数据集。点击「新建数据集」选择已授权的来源，核对字段后即可创建。':'当前没有可用的数据集，请联系数据负责人核对授权。'}</Empty>}
     </Card>
   </>

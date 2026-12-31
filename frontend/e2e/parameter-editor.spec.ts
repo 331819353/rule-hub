@@ -66,7 +66,7 @@ function adminClient(request: APIRequestContext, origin: string, csrf: string, t
   }
 }
 
-const generate = (page: Page) => page.getByRole('button', { name: /^(生成|重新生成)预览$/ })
+const generate = (page: Page) => page.getByRole('button', { name: /^((生成|重新生成)预览|按检索条件预览)$/ }).first()
 
 /** 主题只在点击后生成。以固定结论代替模型，返回实际送出的请求，用于核对参数与预览身份。 */
 async function mockTopicPreview(page: Page) {
@@ -440,10 +440,10 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
         await expect(versions.getByRole('button', { name: '检查恢复' })).toBeVisible()
         await versions.getByRole('button', { name: '返回版本列表' }).click()
         await expect(versions.getByRole('button', { name: '查看 v1 详情' })).toBeVisible()
-        await versions.getByRole('button', { name: '关闭', exact: true }).click()
+        await versions.getByRole('button', { name: '关闭窗口', exact: true }).click()
         await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=versions`)
         await expect(versions.getByRole('button', { name: '查看 v1 详情' })).toBeVisible()
-        await versions.getByRole('button', { name: '关闭', exact: true }).click()
+        await versions.getByRole('button', { name: '关闭窗口', exact: true }).click()
         await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=rules`)
       })
       const instruction = '当 amount 小于 7 时，标记为 复核'
@@ -469,7 +469,9 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       await editor.goto(url)
       await editor.getByRole('button', { name: '添加单元', exact: true }).click()
       const preview = awaitPreview(editor)
-      await editor.getByRole('dialog', { name: '添加单元' }).getByRole('button', { name: '添加' + sceneName, exact: true }).click()
+      const picker = editor.getByRole('dialog', { name: '添加单元' })
+      await picker.getByRole('checkbox', { name: '选择' + sceneName, exact: true }).check()
+      await picker.getByRole('button', { name: '添加所选单元（1）' }).click()
       await generate(editor).click()
       const response = await preview
       expect(response.ok()).toBe(true)

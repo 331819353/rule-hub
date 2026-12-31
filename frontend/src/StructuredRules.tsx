@@ -4,6 +4,17 @@ import { ActionEditor, ColumnEditor, ConditionEditor, DerivedFieldEditor } from 
 import { datasetAlias, sceneDatasetNames, sceneDatasets, withSceneDatasets, type SceneEditProps } from './SceneFields'
 import { AddButton, OrderButtons, RemoveButton, Select, TextInput } from './ui'
 
+/**
+ * 单元是否仍保存着旧的结构化条件、样式、派生字段或隐藏列。这些设置会影响取数，
+ * 因此旧单元须能看到并清除；没有时不再提供入口，过滤、计算与输出字段都在规则配置中完成。
+ */
+export function hasLegacyRules(config: JsonObject) {
+  return [config, ...arrayValue<JsonObject>(config.datasets)].some(item =>
+    ['logicRules', 'styleRules', 'derivedFields'].some(key => arrayValue(item[key]).length > 0) ||
+    arrayValue<JsonObject>(item.columns).some(column => column.visible === false))
+}
+
+/** 旧单元中结构化条件、派生字段与展示列的编辑面板。 */
 export function StructuredRules({ config, change, readOnly, tables }: SceneEditProps & { tables?: SourceTable[] }) {
   const allDatasets = sceneDatasets(config, tables)
   const configuredDatasets = allDatasets.filter(ds => {

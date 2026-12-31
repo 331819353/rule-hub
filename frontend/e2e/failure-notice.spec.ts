@@ -68,7 +68,7 @@ test('主题预览失败时显示单元、原因、错误码与请求 ID', async
       [502, 'SOME_NEW_CODE', '新增的错误说明', '原因：新增的错误说明'],
     ] as const) {
       failure = { type: 'error', status, requestId: 'req-check', error: { code: errorCode, message, details: { sectionCode: 'rulehub_v3_cross', sectionTitle: '跨源住院日' } } }
-      await preview.getByRole('button', { name: /生成预览$/ }).click()
+      await preview.getByRole('button', { name: /(生成预览|按检索条件预览)$/ }).first().click()
       await expect(preview.getByText(shown)).toBeVisible()
       await expect(preview.getByText('分析单元「跨源住院日」未能完成')).toBeVisible()
       await expect(preview.getByText(`错误码 ${errorCode} · 请求 ID req-check`)).toBeVisible()

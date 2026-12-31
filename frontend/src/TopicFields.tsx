@@ -191,7 +191,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base,
     change({ ...config, sections: sections.map((item, pos) => pos === index ? { ...item, ...patch } : item) })
   }
 
-  /** 单选和批量添加共用入口，按单元编码拦截已存在的引用和同批次的重复选择。 */
+  /** 添加勾选的单元，按单元编码拦截已存在的引用和同批次的重复选择。 */
   function add(units: PublishedResource[]) {
     if (readOnly) return
     const unique = new Map(units.filter(unit => !addedKeys.has(unit.code)).map(unit => [unit.code, unit]))
@@ -302,9 +302,6 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base,
               </label>
               <div className="actions">
                 <Badge>v{unit.version}</Badge>
-                <Button aria-label={'添加' + name} onClick={() => add([unit])}>
-                  <Plus size={16} aria-hidden="true" />添加
-                </Button>
               </div>
             </div>
             <small className="subline"><code>{unit.code}</code></small>

@@ -311,7 +311,6 @@ export function ParameterManagerDialog({ base, csrf, canManage, onChange }: {
         {/* 关闭后卸载，下次打开重新读取最新参数。 */}
         {opened && <ParameterAssets base={base} csrf={csrf} canManage={canManage} canTransfer={false} embedded onChange={onChange} />}
       </div>
-      <div className="dialog-actions"><Button onClick={() => dialog.current?.close()}>关闭</Button></div>
     </dialog>
   </>
 }

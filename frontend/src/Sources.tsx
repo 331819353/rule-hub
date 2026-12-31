@@ -95,12 +95,6 @@ function SourceTestError({ error, haierIAMConfigured }: { error: unknown; haierI
 
 /** 按当前资源路径选择数据源页面。 */
 export function Sources(props: Props) {
-  if (props.sourceId === 'new') {
-    return permitted(props.capabilities, 'source.create') ? <SourceCreate {...props} /> : <>
-      <PageHead title="新增数据源" breadcrumb={props.link(props.root + '/sources', '数据源')} />
-      <Card><Empty>当前账号无法新增数据源。</Empty></Card>
-    </>
-  }
   return props.sourceId ? <SourceDetail {...props} sourceId={props.sourceId} /> : <SourceList {...props} />
 }
 
@@ -973,16 +967,6 @@ function CreateSourceDialog({ base, csrf, canTest, haierIAMConfigured, onCreated
   </>
 }
 
-function SourceCreate({ base, root, csrf, capabilities, haierIAMConfigured, link, navigate }: Props) {
-  return <>
-    <PageHead title="新增数据源" breadcrumb={link('/sources', '数据源')} />
-    <Card icon={Settings2} title="连接配置">
-      <ConnectionForm base={base} csrf={csrf} canTest={permitted(capabilities, 'source.test')} haierIAMConfigured={haierIAMConfigured}
-        onSave={source => navigate(sourceHref(root, source.sourceId), { replace: true })} onCancel={() => navigate(root + '/sources')} />
-    </Card>
-  </>
-}
-
 function EditSource({ source, base, csrf, canTest, haierIAMConfigured, disabled, compact, onSave, onSavedTest }: {
   source: Source
   base: string
@@ -1320,7 +1304,8 @@ function SourceDatasetsCard({ base, root, csrf, source, link }: {
         {!syncing && <RefreshCw size={15} aria-hidden="true" />}{syncing ? '正在同步…' : '重新同步接口字段'}
       </Button>}
       {/* 刷新时保留键盘焦点，仅暂停重复点击。图标等宽替换，不在表格上方插入加载行。 */}
-      {!disabled && <Button aria-busy={datasets.loading} aria-disabled={datasets.loading} onClick={datasets.loading ? undefined : datasets.reload}>
+      {/* 接口的「重新同步接口字段」完成后会重新读取列表，不再另放刷新。 */}
+      {!disabled && !canSync && <Button aria-busy={datasets.loading} aria-disabled={datasets.loading} onClick={datasets.loading ? undefined : datasets.reload}>
         {datasets.loading ? <ProgressSpinner /> : <RefreshCw size={16} aria-hidden />}刷新列表
       </Button>}
       {!api && !disabled && link(root + '/datasets?source=' + encodeURIComponent(source.sourceId), '新建数据集')}

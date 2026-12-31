@@ -29,11 +29,14 @@ test('数据源操作在桌面与手机上均位于记录范围内', async ({ pa
 // Validation has its own track. Scrolling a tall form must keep its submitter and cancel action reachable.
 test('校验提示保留同行控件对齐，短视口弹窗操作固定', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto('/sources/new')
+  await page.goto('/sources')
+  await page.getByRole('button', { name: '新增数据源' }).click()
   const name = page.getByRole('textbox', { name: '数据源名称' })
   const type = page.getByRole('combobox', { name: '数据源类型' })
   await name.fill('长'.repeat(101))
   await expect(name).toHaveAttribute('aria-invalid', 'true')
+  // 弹窗入场动画结束后再量位置，避免两次测量之间仍在移动。
+  await page.getByRole('dialog', { name: '新增数据源' }).evaluate(el => Promise.all(el.getAnimations({ subtree: true }).map(animation => animation.finished)))
   const inputBox = (await name.boundingBox())!
   const selectBox = (await type.boundingBox())!
   expect([inputBox.y, inputBox.height]).toEqual([selectBox.y, selectBox.height])

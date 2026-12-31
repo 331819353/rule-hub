@@ -17,10 +17,6 @@ export function bindingOperators(asset: ParameterAsset, fieldType: string) {
     ? Object.keys(comparisons) : ['eq', 'neq']
 }
 
-function fieldName(field: Field) {
-  return field.label || field.alias || field.columnName || field.fieldId
-}
-
 export function supportsField(asset: ParameterAsset, fieldType: string) {
   if (!Object.hasOwn(parameterTypes, fieldType)) return false
   if (asset.shape === 'range' && !rangeParameterTypes.includes(fieldType) && !(asset.type === 'date' && fieldType === 'string')) return false

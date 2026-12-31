@@ -527,10 +527,8 @@ test('普通成员核对区域销售、订单与客单价并重查发布成果',
     await expect(page.getByText('已保存')).toBeVisible({timeout:15000})
     await nav('单元配置')
     await click('添加单元')
-    if (members.length > 1) {
-      for (const member of members) await click('选择'+member.unit,dialog.getByRole('checkbox',{name:'选择'+member.unit,exact:true}))
-      await click('添加所选单元', dialog.getByRole('button',{name:/添加所选单元/}))
-    } else await click('选择本轮单元',dialog.getByRole('button',{name:'添加'+members[0].unit,exact:true}))
+    for (const member of members) await click('选择'+member.unit,dialog.getByRole('checkbox',{name:'选择'+member.unit,exact:true}))
+    await click('添加所选单元', dialog.getByRole('button',{name:/添加所选单元/}))
     log('end',stage)
     await task('主题综合','生成预览',/正在生成/)
     await expect(preview.getByRole('article',{name:'主题结论'})).toBeVisible()

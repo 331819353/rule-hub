@@ -13,7 +13,7 @@ import { Sources } from './Sources'
 import { ParameterAssets } from './ParameterAssets'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
 import { ActivityLogs, Users } from './WorkspaceAdmin'
-import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, SubPageTitle, TableScroll, Tabs, useLoad } from './ui'
+import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, SubPageTitle, TableScroll, useLoad } from './ui'
 import { Brand, PLATFORM_DESCRIPTION, PLATFORM_TITLE } from './Brand'
 import './theme.css'
 import './styles.css'
@@ -207,8 +207,14 @@ function App() {
       navigate('/' + entry, { replace: true, force: true })
     } else if (currentKey === 'result-tables') {
       navigate((pathScope ? recordPath(pathScope) : '') + '/sources', { replace: true, force: true })
-    } else if (currentKey === 'service-catalog') {
-      // 数据目录已并入发行管理，旧链接与书签转到新页面。
+    } else if (currentKey === 'sources' && detail === 'new') {
+      // 新增数据源在列表页的弹窗中完成，不再有独立页面。
+      navigate('/sources', { replace: true, force: true })
+    } else if (currentKey === 'rule-configurations') {
+      // 规则配置已并入分析单元。
+      navigate('/scenes', { replace: true, force: true })
+    } else if (currentKey === 'service-catalog' || currentKey === 'services') {
+      // 数据目录与结论服务已并入发行管理，旧链接与书签转到新页面。
       navigate('/service-versions', { replace: true, force: true })
     } else if (currentKey === 'operator-tests') {
       // 算子测试页已移除：自订与组合算子都在各自的编辑页中测试。
@@ -217,7 +223,7 @@ function App() {
       // 加工流程、可视化编排与执行调试已移除，链路统一在分析单元中编排。
       navigate('/chains', { replace: true, force: true })
     }
-  }, [session, segments.length, currentKey, pathScope, navigate])
+  }, [session, segments.length, currentKey, detail, pathScope, navigate])
 
   function follow(event: MouseEvent<HTMLAnchorElement>, address: string, keepForm = false) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
@@ -312,19 +318,9 @@ function App() {
         case 'logs': return <ActivityLogs />
       }
     }
-    if (currentKey === 'services' && (detail === 'data-services' || detail === 'rule-services')) {
-      return <Card><Empty action={link(root + '/services/conclusion-services', '打开结论服务')}>
-        {detail === 'rule-services' ? '规则服务已停止提供，对外输出仅保留结论服务。' : '数据输出已停止提供，对外输出仅保留结论服务。'}
-      </Empty></Card>
-    }
-    if (currentKey === 'rule-configurations') {
-      return <Card><Empty action={link(root + '/scenes', '打开分析单元')}>
-        规则配置已并入分析单元，请在分析单元的「规则配置」页签中编写、润色和发布规则。
-      </Empty></Card>
-    }
-    if (isScene || currentKey === 'topics' || currentKey === 'services') {
-      const type: ResourceType = currentKey === 'services' ? 'conclusion-services' : isScene ? 'scenes' : 'topics'
-      const code = currentKey === 'services' ? pageSegments[2] : detail
+    if (isScene || currentKey === 'topics') {
+      const type = isScene ? 'scenes' : 'topics'
+      const code = detail
       const editorProps = { ...common, setDirty, initialPreview: previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined,
         carryPreview: (path: string, settings: PreviewSettings) => setPreviewHandoff({ path, settings }) }
       // 新建主题首次自动保存后地址换成正式编码，编辑器沿用原来的 key，不重新挂载，正在输入的内容与焦点都保留。

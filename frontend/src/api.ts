@@ -326,7 +326,6 @@ export const resources = {
   'conclusion-services': { label: '结论服务', capability: 'conclusionService' },
 } as const
 export type ResourceType = keyof typeof resources
-export type ServiceType = 'conclusion-services'
 
 export type Resource = {
   apiCallable?: boolean

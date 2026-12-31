@@ -1,4 +1,4 @@
-import { Activity, AlarmClock, Ban, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plug, Plus, RefreshCw, RotateCcw } from 'lucide-react'
+import { Activity, AlarmClock, Ban, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plug, Plus, RotateCcw } from 'lucide-react'
 import { useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, collect, formatTime, withBase, type Collection } from './api'
 import { ActionLabel, DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
@@ -325,7 +325,7 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
     {metrics.loading && <Loading shape="chart" />}
     {!!metrics.data?.items.length && <CallOverview items={metrics.data.items} />}
     {metrics.data && !metrics.data.items.length && <Empty>近 24 小时没有调用。</Empty>}</section>
-    <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); applySearch() }}>
+    <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); applySearch(); metrics.reload() }}>
       <SearchInput label="关键字 / 请求 ID" placeholder="搜索请求 ID、接口、错误码或 Haier 账号" value={input} onChange={event => setInput(event.target.value)} />
       <TextInput label="对象编码" placeholder="按数据集、单元或主题编码过滤" value={topicInput} onChange={event => setTopicInput(event.target.value)} />
       <Select label="状态码" value={statusGroup} onChange={event => {
@@ -339,8 +339,8 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
         <option value="5xx">5xx 服务端错误</option>
       </Select>
       <div className="actions">
-        <Button primary type="submit" busy={result.loading} disabled={loadingMore}>筛选</Button>
-        <Button busy={metrics.loading} disabled={loadingMore} onClick={() => { applySearch(appliedFilters); metrics.reload() }}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
+        {/* 条件不变时再次查询即为刷新，统计一并更新。 */}
+        <Button primary type="submit" busy={result.loading} disabled={loadingMore}>查询</Button>
       </div>
     </form>
     <ErrorNotice error={result.error} retry={result.reload} />
@@ -392,9 +392,6 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
           ['总耗时', `${detailCall.durationMs} ms`],
         ]} />
       </div>}
-      <div className="dialog-actions">
-        <Button onClick={() => detailDialog.current?.close()}>关闭</Button>
-      </div>
     </dialog>
   </>
 }
@@ -624,9 +621,6 @@ export function APIKeys({ csrf }: { csrf: string }) {
       <div className="fields dialog-body">
         {active && <APIKeyCalls basePath={'/api-keys/' + encodeURIComponent(active.keyId)} key={active.keyId} />}
       </div>
-      <div className="dialog-actions">
-        <Button onClick={() => callsDialog.current?.close()}>关闭</Button>
-      </div>
     </dialog>
 
     <dialog ref={mcpDialog} className="dialog dialog-panes" data-panel="calls"
@@ -634,9 +628,6 @@ export function APIKeys({ csrf }: { csrf: string }) {
       <DialogHeading id={mcpDialogTitle} icon={Plug}>{mcpKey ? `${mcpKey.name} · MCP 接入` : 'MCP 接入'}</DialogHeading>
       <div className="fields dialog-body">
         {mcpKey && <MCPAccessPanel keyId={mcpKey.keyId} name={mcpKey.name} csrf={csrf} onChange={result.reload} key={mcpKey.keyId} />}
-      </div>
-      <div className="dialog-actions">
-        <Button onClick={() => mcpDialog.current?.close()}>关闭</Button>
       </div>
     </dialog>
 

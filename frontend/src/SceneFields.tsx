@@ -1,6 +1,6 @@
 import { Database } from 'lucide-react'
 import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
-import { admin, arrayValue, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type SourceTable } from './api'
+import { admin, arrayValue, isAPITable, objectValue, textValue, type JsonObject, type QueryInputFormat, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
 import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQueryInputs'
 import { datasetConditionParameters, inputParameterIds, parameterInputs, withInputParameters } from './DatasetParameters'

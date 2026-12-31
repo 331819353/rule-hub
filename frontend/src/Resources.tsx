@@ -1,19 +1,19 @@
-import { CircleAlert, CircleCheck, Copy, ClipboardList, LoaderCircle, PencilLine, Eye, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
+import { CircleAlert, CircleCheck, Copy, ClipboardList, LoaderCircle, PencilLine, Eye, FileClock, FilePlus2, Layers3, Network, Rocket, Save, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { APIError, admin, arrayValue, collect, formatTime, getTables, objectValue, permitted, recordPath, resources, textValue, withBase, type ChainState, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
-import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
+import { OverviewFields, published, type PublishedResource } from './ConfigFields'
 import { configFieldLabels } from './configLabels'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { ChainBadges, OperatorChains } from './OperatorChains'
 import { topicDraftSearchConfig, topicPreviewDefinitions } from './topicPreviewSearch'
-import { StructuredRules } from './StructuredRules'
+import { hasLegacyRules, StructuredRules } from './StructuredRules'
 import { SceneDatasets, repairSceneDatasetBindings } from './SceneFields'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { ParameterManagerDialog } from './ParameterAssets'
 import { EditorViewSwitch, EffectPreviewLayout, useEditorView } from './EffectPreviewLayout'
 import { MoreActions } from './MoreActions'
 import { TopicEffectPreview } from './EffectResult'
-import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
+import { withPreviewConnectionRecovery } from './previewProcessing'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
 import { previewHelp, RuleConfigurationFlow, type UnitPreviewView } from './RuleConfigurationFlow'
@@ -21,7 +21,7 @@ import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { DialogHeading, Tabs } from './ui'
 import { ManagementMetrics } from './ManagementMetrics'
-import { ActionLabel, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Segmented, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { ActionLabel, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Segmented, Status, Success, TableScroll, TextArea, useLoad } from './ui'
 
 type Navigation = {
   link: (href: string, label: string) => React.ReactNode
@@ -29,17 +29,19 @@ type Navigation = {
 }
 
 type ListProps = Navigation & {
-  type: ResourceType
+  type: EditorType
   base: string
   root: string
   capabilities: string[]
   csrf: string
 }
 
-const descriptions: Record<ResourceType, string> = {
+/** 有列表与编辑页的对象。结论服务由发行版生成，在发行管理中维护。 */
+type EditorType = Exclude<ResourceType, 'conclusion-services'>
+
+const descriptions: Record<EditorType, string> = {
   scenes: '管理分析单元的基本信息、规则和数据集设置。',
   topics: '编排已发布的分析单元并预览整体效果。',
-  'conclusion-services': '使用 DeerFlow 智能体、技能和已校验的证据生成分析结论。',
 }
 
 export function resourceHref(root: string, type: ResourceType, code?: string) {
@@ -50,7 +52,7 @@ export function resourceHref(root: string, type: ResourceType, code?: string) {
 
 export function ResourceList({ type, base, root, capabilities, csrf, link, navigate }: ListProps) {
   const metadata = resources[type]
-  const ItemIcon = type === 'topics' ? Network : type.includes('services') ? Workflow : Layers3
+  const ItemIcon = type === 'topics' ? Network : Layers3
   const isScene = type === 'scenes'
   const [filter, setFilter] = useState('')
   const [tags, setTags] = useState('')
@@ -80,9 +82,6 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
   const filtered = isScene ? !!sceneQuery : !!trimmed
   const items = isScene ? data : data?.filter(item => [item.name || textValue(item.config?.name), item.code].some(value => value.toLowerCase().includes(trimmed)))
   const href = resourceHref(root, type)
-  const newButton = () => <Button primary onClick={() => navigate(href + '/new')}>
-    <FilePlus2 size={17} aria-hidden="true" />新建{metadata.label}
-  </Button>
 
   async function duplicateRow(item: Resource) {
     if (duplicatingCode) return
@@ -108,7 +107,8 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
   }
 
   return <>
-    <PageHead title={metadata.label} help={descriptions[type]} actions={canCreate && newButton()} />
+    <PageHead title={metadata.label} help={descriptions[type]} actions={canCreate && <Button primary onClick={() => navigate(href + '/new')}>
+      <FilePlus2 size={17} aria-hidden="true" />新建{metadata.label}</Button>} />
     <div className="card-stack">
       <section className="management-overview" aria-label="发布状态">
         {!data && result.loading ? <Loading shape="metrics"/> : <ManagementMetrics label="发布状态" metrics={[
@@ -143,7 +143,7 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
               <td data-label="状态"><Status status={item.status || (item.currentVersion ? 'published' : 'draft')} /></td>
               <td data-label="草稿修订" className="numeric">{item.draftRevision}</td><td data-label="当前版本" className="numeric">{item.currentVersion ? 'v' + item.currentVersion : '—'}</td>
               {showActions && <td className="row-actions"><div className="actions management-table-actions">
-                {canCreate && type !== 'conclusion-services' && <Button className="compact-button" busy={duplicatingCode === item.code} disabled={!!duplicatingCode}
+                {canCreate && <Button className="compact-button" busy={duplicatingCode === item.code} disabled={!!duplicatingCode}
                   tooltip="复制" onClick={() => void duplicateRow(item)}><Copy size={16} aria-hidden="true" /><ActionLabel>复制</ActionLabel></Button>}
                 {canDelete(item) && <ResourceDelete type={type} item={item} compact
                   path={(item.scope ? recordPath(item.scope) : base) + '/' + type + '/' + encodeURIComponent(item.code)} csrf={csrf}
@@ -151,7 +151,7 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
               </div></td>}
             </tr>
           })}</tbody>
-        </table></TableScroll> : <Empty kind={filtered ? 'filter' : 'empty'} action={!filtered && canCreate && newButton()}>{filtered ? '没有符合筛选条件的记录。' : '还没有已创建的' + metadata.label + '。'}</Empty>)}
+        </table></TableScroll> : <Empty kind={filtered ? 'filter' : 'empty'}>{filtered ? '没有符合筛选条件的记录。' : '还没有已创建的' + metadata.label + '。'}</Empty>)}
       </Card>
     </div>
   </>
@@ -180,14 +180,13 @@ function ResourceDelete({ type, item, path, csrf, compact, disabled, dirty, onDe
   </ConfirmAction>
 }
 
-function startingConfig(type: ResourceType): JsonObject {
+function startingConfig(type: EditorType): JsonObject {
   const shared = { name: '', description: '' }
   switch (type) {
     case 'scenes': return {
       ...shared, tags: [], analysisMarkdown: '', datasets: [], structuredRules: [],
     }
     case 'topics': return { ...shared, executionMode: 'deep', designMarkdown: '', designAttachments: [], sections: [] }
-    case 'conclusion-services': return { ...shared, topicCode: '', topicVersion: 0, sections: [], parameters: [] }
   }
 }
 
@@ -343,7 +342,6 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const canPreview = (type === 'scenes' || type === 'topics') && (permitted(resourceCapabilities, capability + '.preview') || !exists && canEdit)
   const canPublish = exists && permitted(resourceCapabilities, capability + '.publish')
   const canDelete = exists && permitted(resourceCapabilities, capability + '.delete')
-  const isService = type === 'conclusion-services'
   const isScene = type === 'scenes'
   const isTopic = type === 'topics'
   // 打开时已存在的主题才需要补齐历史引用；新建主题自动保存后沿用已读取的列表，单元卡片不会闪回加载状态。
@@ -357,13 +355,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   // 新表单以初始值为基线。浏览页签不产生改动，自定义编码也属于需要保护的输入。
   const dirty = code !== saved.code || errors.size > 0 || JSON.stringify(config) !== JSON.stringify(saved.config)
   const href = resourceHref(root, type)
-  const editorTabs: readonly EditorTab[] = isScene ? sceneTabs
-    : isTopic ? [['overview', '基本信息'], ['sections', '单元配置']]
-    : [['overview', '基本信息'], ['bindings', '服务绑定']]
-  const utilityTabs: EditorTab[] = []
-  if (exists && isService) utilityTabs.push(['versions', '版本历史'])
-  const tabs = [...editorTabs, ...utilityTabs]
-  const selectedTab = tabs.some(([id]) => id === tab) ? tab : editorTabs[0][0]
+  const tabs: readonly EditorTab[] = isScene ? sceneTabs : [['overview', '基本信息'], ['sections', '单元配置']]
+  const selectedTab = tabs.some(([id]) => id === tab) ? tab : tabs[0][0]
   // 保存期间可能切换页签，自动创建后更换地址时要停留在当前页签。
   const selectedTabRef = useRef(selectedTab)
   selectedTabRef.current = selectedTab
@@ -441,9 +434,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     const trimmedCode = code.trim()
     const body = exists
       ? { draftRevision: savedRef.current.draftRevision, config: stored }
-      : isService
-        ? { code: trimmedCode, config: stored }
-        : { ...(trimmedCode ? { code: trimmedCode } : {}), config: stored }
+      : { ...(trimmedCode ? { code: trimmedCode } : {}), config: stored }
     const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, signal, body })
     const complete = { ...savedRef.current, ...next, config: next.config ?? stored }
     setCode(complete.code)
@@ -526,8 +517,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       navigate(editorTabHref('overview'), { force: true })
       return
     }
-    if ((isService && !/^[A-Za-z0-9_-]+$/.test(trimmedCode)) || !textValue(config.name).trim()) {
-      setError(new Error(isService ? '请填写名称，并为编码使用字母、数字、连字符或下划线。' : `请填写${resources[type].label}名称。`))
+    if (!textValue(config.name).trim()) {
+      setError(new Error(`请填写${resources[type].label}名称。`))
       navigate(editorTabHref('overview'), { force: true })
       return
     }
@@ -697,7 +688,6 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const parameterManager = <ParameterManagerDialog base={base} csrf={csrf} canManage={permitted(capabilities, 'parameter.manage')} onChange={parameterAssets.reload} />
   const label = resources[type].label
   const displayName = textValue(config.name) || (exists ? isScene ? saved.name || label : code : '新建' + label)
-  const description = isService && exists ? code : undefined
   const overview = <Card icon={ClipboardList} title="基本信息">{isTopic
     ? <TopicOverview {...shared} canEdit={canEdit} path={path} code={code} setCode={setCode} isNew={!exists} onCodeFocus={setCodeFocused} />
     : <OverviewFields {...shared} type={type} code={code} setCode={setCode} isNew={!exists} />}</Card>
@@ -705,7 +695,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
     <div className="card-stack" hidden={selectedTab !== 'scope'}>
       <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets} loadFieldValues={loadFieldValues} manager={parameterManager} />
-      <StructuredRules {...shared} tables={tables.data} />
+      {/* 已由规则配置取代，只在仍保存着这类设置的旧单元中显示，便于查看与清除。 */}
+      {hasLegacyRules(config) && <StructuredRules {...shared} tables={tables.data} />}
     </div>
     {/* 规则配置页签：点选规则并映射链路；结论预览挂到共用的效果预览面板。
         流程在其他页签也保持挂载，切换页签不丢失运行进度与预览结果。 */}
@@ -715,23 +706,13 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision}
       previewUnavailable={!saved.draftRevision ? '点击「运行规则」会先创建分析单元再运行；创建后可查看效果预览。' : undefined}
       openPreview={() => editorView.setView('preview')} loadFieldValues={loadFieldValues}
-      sharedPreview={canPreview} previewTarget={rulePreviewTarget} previewActionsTarget={rulePreviewActions} previewView={unitPreviewView} onPreviewStale={setRulePreviewStale}
+      runVisible={selectedTab === 'rules' && editorView.view === 'split'} previewTarget={rulePreviewTarget} previewActionsTarget={rulePreviewActions} previewView={unitPreviewView} onPreviewStale={setRulePreviewStale}
       onChainPublished={chain => {
         setFollowedChain(chain.version)
         setFeedback(`编排完成，已为单元 v${chain.unitVersion} 自动发布链路 v${chain.version}。`)
         previewVersions.reload()
-      }}
-      openTab={canEdit ? tab => navigate(editorTabHref(tab), { force: true }) : undefined} /></div>}
+      }} /></div>}
   </>
-  const draftSummary = <Card icon={GitBranch} title="草稿与发布">
-    <InfoPairs rows={[
-      ['草稿修订', saved.draftRevision || '未保存'],
-      ['当前发布', saved.currentVersion ? 'v' + saved.currentVersion : '待发布'],
-    ]} />
-    <IssueList issues={saved.issues} />
-    {!!errors.size && <Guidance tone="warning">请修正表单中标记的问题。</Guidance>}
-    {exists && isService && <div className="card-footer">{link(editorTabHref('versions'), '查看版本历史')}<GitBranch size={16} aria-hidden="true" /></div>}
-  </Card>
   const topicEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
     {configuringUnits && <TopicUnitConfiguration {...shared} result={unitVersions} base={base}
@@ -752,7 +733,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     {saved.currentVersion ? <Badge tone="success">已发布 v{saved.currentVersion}</Badge> : exists && !isScene && <Badge>草稿</Badge>}
     {saved.status === 'disabled' && <Status status="disabled" />}
   </>
-  const canDuplicateCurrent = exists && !isService && permitted(capabilities, capability + '.create')
+  const canDuplicateCurrent = exists && permitted(capabilities, capability + '.create')
   const canToggleDisable = exists && !!saved.currentVersion &&
     permitted(resourceCapabilities, capability + (saved.status === 'disabled' ? '.enable' : '.disable'))
   // Keep resource management together and reserve the trailing group for draft and release actions.
@@ -813,7 +794,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     </div>
   </div>
   return <FormValidityContext.Provider value={reportValidity}>
-    <PageHead sticky title={displayName} description={description} help={exists ? undefined : descriptions[type]} breadcrumb={link(href, breadcrumbLabel)}
+    <PageHead sticky title={displayName} help={exists ? undefined : descriptions[type]} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />
     <div className="editor-tabbar" ref={tabBar}>
       <Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>
@@ -860,15 +841,6 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
             versions={previewVersions.data} assets={parameterAssets} tables={tables.data} settings={previewSettings} setSettings={setPreviewSettings} /></div>
         </Card>}>{sceneEditor}</EffectPreviewLayout>
       : sceneEditor)}
-    {isService && <div className="bento">
-      <div className="primary-span management-card-column" hidden={selectedTab === 'versions'}>
-        <div hidden={selectedTab !== 'overview'}>{overview}</div>
-        <div hidden={selectedTab !== 'bindings'}><Card icon={Network} title="服务绑定"><ServiceFields {...shared} base={base} type={type} /></Card></div>
-      </div>
-      {selectedTab !== 'versions' && <div className="secondary-span management-card-column">{draftSummary}</div>}
-      {selectedTab === 'versions' && <Versions type={type} path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
-        onRestore={updateResource} onError={setError} />}
-    </div>}
     <dialog className={'dialog management-form-dialog' + ''} ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
       event.preventDefault()
       closePublish()
@@ -997,15 +969,14 @@ async function loadVersions(path: string, signal: AbortSignal) {
 
 function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, onRestore, onError }: {
   path: string; type: ResourceType; csrf: string; saved: Resource; dirty: boolean; versions: ReturnType<typeof useLoad<Version[]>>
-  detailVersion?: number
+  detailVersion: number
   onRestore: (resource: Resource) => void; onError: (error: unknown) => void
 }) {
-  const [selected, setSelected] = useState<number>()
   const [left, setLeft] = useState('draft')
   const [comparison, setComparison] = useState<JsonObject>()
   const [candidate, setCandidate] = useState<JsonObject>()
   const [busy, setBusy] = useState('')
-  const active = versions.data?.find(item => item.version === (detailVersion ?? selected))
+  const active = versions.data?.find(item => item.version === detailVersion)
   const canRestore = permitted(saved.capabilities, resources[type].capability + '.restore')
   const canRetire = permitted(saved.capabilities, resources[type].capability + '.retire')
 
@@ -1042,21 +1013,6 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, onR
   }
 
   return <>
-    {detailVersion === undefined && <Card title="版本历史" className={'management-version-history ' + (active ? 'primary-span' : 'full-span')}>
-      {versions.loading && <Loading />}
-      <ErrorNotice error={versions.error} retry={versions.reload} />
-      {versions.data && (versions.data.length ? <TableScroll label="版本历史"><table>
-        <thead><tr><th scope="col" className="numeric">版本</th><th scope="col">状态</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
-        <tbody>{versions.data.map(version => <tr key={version.version}>
-          <td className="numeric"><button type="button" className="text-button" aria-pressed={selected === version.version} onClick={() => {
-            setSelected(version.version)
-            setComparison(undefined)
-            setCandidate(undefined)
-          }}><GitCommitHorizontal size={16} />v{version.version}</button></td>
-          <td><Status status={version.status} /></td><td className="management-date">{formatTime(version.publishedAt)}</td><td className="management-description">{version.changeNote || '—'}</td>
-        </tr>)}</tbody>
-      </table></TableScroll> : <Empty>首次发布后，版本记录会显示在这里。</Empty>)}
-    </Card>}
     {active && <Card title={'版本 v' + active.version} className="secondary-span">
       <InfoPairs rows={[[ '发布于', formatTime(active.publishedAt)], ['发布人', active.publishedBy === 'primary' ? '本地管理员 (primary)' : active.publishedBy === 'secondary' ? '本地协作成员 (secondary)' : (active.publishedBy || '—')], ['状态', <Status status={active.status} />]]} />
       {!!active.dependencies?.length && <section className="spaced">

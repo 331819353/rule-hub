@@ -148,7 +148,7 @@ function ScriptLibrary({ index, composite, base, root, csrf, link, navigate, rel
           : item.draft && !item.versions?.length && <ConfirmAction compact danger title="删除草稿？" description={`「${shown!.name}」还没有发布过，删除后无法恢复。`} confirmLabel="删除草稿" pendingLabel="正在删除…"
             action={async () => { await admin(base + '/studio/script-remove', { method: 'POST', csrf, body: { definition: item.draft!.definition, revision: item.draft!.revision } }); reload() }}>删除</ConfirmAction>}
       </div>} />)}</TileGrid>
-      : <Empty kind={search || category ? 'filter' : 'empty'} action={!search && !category ? link(root + page.path + '?new=1', '新建' + page.noun) : undefined}>
+      : <Empty kind={search || category ? 'filter' : 'empty'}>
         {search || category ? '没有匹配的算子。' : composite ? '还没有组合算子。把常用的几个算子串在一起，只留一组入参，就能在各分析单元中重复使用。' : '还没有自订算子。内置算子无法表达的处理逻辑，可以写成 Python 脚本或交给 Agent 编写。'}</Empty>}
   </Card>
 }

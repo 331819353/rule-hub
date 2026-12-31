@@ -1,7 +1,7 @@
-import { ClipboardList, UsersRound, Activity, Check, Copy, Eye, FolderOpen, RefreshCw } from 'lucide-react'
+import { ClipboardList, UsersRound, Activity, Check, Copy, Eye, FolderOpen } from 'lucide-react'
 import { useId, useMemo, useRef, useState } from 'react'
 import { APIKeyCalls } from './APIKeys'
-import { admin, collect, formatTime, type Collection, type JsonObject, type Resource, type Source, type SourceTable } from './api'
+import { admin, collect, formatTime, type Collection, type JsonObject, type Resource, type Source } from './api'
 import type { ParameterAsset } from './parameterAssetConfig'
 import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, JsonView, Loading, PageHead, SearchInput, Select, Status, Tabs, TableScroll, useLoad } from './ui'
 
@@ -158,9 +158,6 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
           </section>)
         })()}
       </div>
-      <div className="dialog-actions">
-        <Button onClick={() => assetsDialog.current?.close()}>关闭</Button>
-      </div>
     </dialog>
   </>
 }
@@ -220,14 +217,6 @@ export function OwnerTransfer({ base, kind, code, ownerId, csrf, disabled, compa
       </form>
     </dialog>
   </>
-}
-
-export function FieldChoices({ title, table, ids, change }: { title: string; table: SourceTable; ids: string[]; change: (ids: string[]) => void }) {
-  return <fieldset className="management-options"><legend>{title}</legend><div className="choice-grid">{table.fields?.map(field =>
-    <label className="check" key={field.fieldId}><input type="checkbox" checked={ids.includes(field.fieldId)}
-      onChange={e => change(e.target.checked ? [...ids, field.fieldId] : ids.filter(id => id !== field.fieldId))} />
-      {field.alias || field.columnName || field.fieldId}
-    </label>)}</div></fieldset>
 }
 
 type AuditLog = JsonObject & { requestId: string; actor: string; action: string; object?: string; at: string }
@@ -315,7 +304,6 @@ function AuditLogs() {
   const [input, setInput] = useState('')
   const [category, setCategory] = useState('')
   const [applied, setApplied] = useState({ q: '', category: '' })
-  const [refreshing, setRefreshing] = useState(false)
   const [visibleLimit, setVisibleLimit] = useState(AUDIT_PAGE_SIZE)
   const [selectedRow, setSelectedRow] = useState<AuditLog>()
   const [copiedId, setCopiedId] = useState('')
@@ -333,8 +321,7 @@ function AuditLogs() {
   const shownItems = allItems.slice(0, visibleLimit)
   const hasMore = shownItems.length < allItems.length
 
-  function applyFilter(next = { q: input.trim(), category }, refresh = false) {
-    setRefreshing(refresh)
+  function applyFilter(next = { q: input.trim(), category }) {
     setVisibleLimit(AUDIT_PAGE_SIZE)
     if (JSON.stringify(next) === JSON.stringify(applied)) result.reload()
     else setApplied(next)
@@ -358,8 +345,8 @@ function AuditLogs() {
         <option value="owner.">资产移交</option>
       </Select>
       <div className="actions">
-        <Button primary type="submit" disabled={result.loading} busy={result.loading && !refreshing}>筛选</Button>
-        <Button disabled={result.loading} busy={result.loading && refreshing} onClick={() => applyFilter(applied, true)}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
+        {/* 条件不变时再次查询即为刷新。 */}
+        <Button primary type="submit" disabled={result.loading} busy={result.loading}>查询</Button>
       </div>
     </form>
     <ErrorNotice error={result.error} retry={result.reload} />
@@ -406,9 +393,6 @@ function AuditLogs() {
           <JsonView value={selectedRow} label="审计日志载荷" />
         </details>
       </div>}
-      <div className="dialog-actions">
-        <Button onClick={() => detailDialog.current?.close()}>关闭</Button>
-      </div>
     </dialog>
   </Card>
 }

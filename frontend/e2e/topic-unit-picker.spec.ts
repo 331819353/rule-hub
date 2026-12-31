@@ -122,7 +122,7 @@ test('一个主题选择多个分析单元，按各单元发布的规则执行',
     }
     await picker.getByRole('button', { name: '取消' }).click()
     const preview = page.getByRole('complementary', { name: '效果预览' })
-    await preview.getByRole('button', { name: '生成预览', exact: true }).click()
+    await preview.getByRole('button', { name: /^(生成预览|按检索条件预览)$/ }).click()
     await expect(preview).toContainText(/8\.33\s*天/, { timeout: 600000 })
     await expect(preview).toContainText('完成率')
     // 数据与图形卡片页签直接读取加工结果，不重新生成结论；切回后结论仍在。
@@ -206,7 +206,8 @@ test('同一主题隐藏已添加单元，移除后恢复可选，其他主题�
     await units.getByRole('button', { name: '移除' + title, exact: true }).click()
     await open.click()
     await expect(picker.getByRole('checkbox')).toHaveCount(1)
-    await picker.getByRole('button', { name: '添加' + pilot.name, exact: true }).click()
+    await picker.getByRole('checkbox', { name: '选择' + pilot.name, exact: true }).check()
+    await picker.getByRole('button', { name: '添加所选单元（1）' }).click()
     await expect(open).toBeDisabled()
     await expect(units.locator(':scope > li')).toHaveCount(remaining + 1)
     const other = await page.context().newPage()

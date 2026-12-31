@@ -159,11 +159,6 @@ function relatedId(ref?: string) {
   return ref?.startsWith(relatedPrefix) ? ref.slice(relatedPrefix.length).split(':')[0] : ''
 }
 
-/** 分析单元是否以点选方式配置规则。 */
-export function isStructured(config?: JsonObject) {
-  return config?.ruleMode === 'structured'
-}
-
 /** 表单中的结构化规则。 */
 export function structuredRules(config?: JsonObject) {
   return arrayValue<StructuredRule>(config?.structuredRules)
@@ -1535,8 +1530,8 @@ const builderHelp = [
 /**
  * 规则配置卡片的内容：规则列表与字段角色。mapping 由外层请求，用来在每条规则旁显示链路编号与无法映射的原因。
  */
-export function RuleBuilder({ config, change, readOnly, tables, openDataScope, mapping, loadFieldValues }: SceneEditProps & {
-  tables?: SourceTable[]; openDataScope?: () => void; mapping?: RuleMapping
+export function RuleBuilder({ config, change, readOnly, tables, mapping, loadFieldValues }: SceneEditProps & {
+  tables?: SourceTable[]; mapping?: RuleMapping
   /** 读取结果表某个字段的实际取值，供比较值点选。 */
   loadFieldValues?: (tableId: string, fieldId: string, signal: AbortSignal) => Promise<unknown[]>
 }) {
@@ -1643,7 +1638,6 @@ export function RuleBuilder({ config, change, readOnly, tables, openDataScope, m
     <div className="inline-heading rule-draft-heading">
       <h3 id={titleId}>业务规则<HelpTip label="规则配置说明" text={builderHelp} /><span className="rule-product-count">{rules.reduce((sum, rule) => sum + (rule.parts?.length ?? 0), 0)}</span></h3>
       {!readOnly && available && <div className="actions">
-        {openDataScope && datasets.length > 0 && <Button onClick={openDataScope}>数据集设置</Button>}
         <AddButton onClick={addDataset}>添加数据集</AddButton>
       </div>}
     </div>

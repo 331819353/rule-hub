@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import { AnimatedNumber, useReveal } from './Motion'
 
@@ -19,9 +18,8 @@ type Distribution = {
 
 /** 将同一集合的两种互斥状态画成比例环。分母为零时不渲染，图例保留原始计数。 */
 function StatusRing({ label, total, count, included, other }: Distribution) {
-  const [complement, setComplement] = useState(false)
-  const percent = 100 * (complement ? total - count : count) / total
-  return <div className="management-metric ring-metric" data-inverted={complement}>
+  const percent = 100 * count / total
+  return <div className="management-metric ring-metric">
     <dt>{label}</dt>
     <dd>
       <span className="metric-ring" aria-hidden>
@@ -33,10 +31,9 @@ function StatusRing({ label, total, count, included, other }: Distribution) {
         <span><AnimatedNumber value={Math.round(percent)} />%</span>
       </span>
       <span className="ring-legend">
-        {[included, other].map((text, index) => <button type="button" key={text}
-          aria-pressed={complement === Boolean(index)} onClick={() => setComplement(Boolean(index))}>
+        {[included, other].map((text, index) => <span key={text}>
           <i aria-hidden />{text}<b>{index ? total - count : count}</b>
-        </button>)}
+        </span>)}
       </span>
     </dd>
   </div>

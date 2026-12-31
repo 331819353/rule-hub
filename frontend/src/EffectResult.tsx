@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useId, useRef, useState } from 'react'
 import { admin, APIError, formatTime, textValue, withBase, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { FileBarChart2, History, RefreshCw } from 'lucide-react'
@@ -556,6 +556,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
   const hasHistory = historyState.status === 'loaded' && historyState.exists
   const hasDisplayedResult = displayed?.status === 'complete'
   const concluded = displayed?.status === 'complete' && Boolean(displayed.data.topicConclusion || displayed.data.unitConclusions?.some(unit => unit.conclusion))
+  // 检索表单的提交按钮已能读取数据、图形卡片并首次生成结论；标题栏只保留它做不到的「重新生成」。
+  const searchable = !duplicate && !assetsUnavailable && definitions.length > 0
   const finished = useFinished(running, concluded && activity.length > 0)
   const sectionNames = new Map(
     (Array.isArray(config.sections) ? config.sections as JsonObject[] : [])
@@ -565,9 +567,9 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
 
   return <Card icon={FileBarChart2} title="效果预览" className="topic-effect-card"
     help="先取得各分析单元所引用版本的结论与加工后的数据，再按设计思路做深度分析，通常需要几分钟。单元草稿的修改发布后才会生效。" actions={<>
-    {typedView ? <Button className="compact-button" busy={typedPreview?.loading} disabled={!exists || !body || typedPreview?.loading}
+    {typedView ? !searchable && <Button className="compact-button" busy={typedPreview?.loading} disabled={!exists || !body || typedPreview?.loading}
       onClick={() => body && void loadTyped(typedView, body)}>{!typedPreview?.loading && <RefreshCw size={16} aria-hidden="true" />}{typedPreview?.loading ? '正在刷新…' : '刷新'}</Button>
-    : <Button primary={names.length === 0} className="compact-button" busy={running} disabled={!body || running}
+    : (!searchable || hasHistory || hasDisplayedResult) && <Button primary={names.length === 0} className="compact-button" busy={running} disabled={!body || running}
       onClick={() => triggerGenerate(hasHistory || hasDisplayedResult)}>
       {running ? '正在生成…' : hasHistory || hasDisplayedResult ? '重新生成预览' : '生成预览'}
     </Button>}
@@ -575,7 +577,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     <div className="fields topic-preview-body">
       <Segmented label="预览内容" active={view}>{topicPreviewViews.map(([id, name]) =>
         <Button key={id} className="compact-button" aria-pressed={view === id} onClick={() => setView(id)}>{name}</Button>)}</Segmented>
-      {!duplicate && !assetsUnavailable && definitions.length > 0 && <form key={searchKey} className="topic-preview-search" aria-label="预览检索条件" aria-describedby={previewHintId}
+      {searchable && <form key={searchKey} className="topic-preview-search" aria-label="预览检索条件" aria-describedby={previewHintId}
         onChange={event => {
           if (!(event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) updateParameters(event.currentTarget)
         }}

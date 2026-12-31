@@ -1,4 +1,4 @@
-import { FilePenLine, ChartNoAxesCombined, ChevronDown, Play, RefreshCw, Workflow } from 'lucide-react'
+import { FilePenLine, Play, RefreshCw, Workflow } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { admin, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
@@ -72,7 +72,7 @@ function collectUnitPreviewDeclarations(config: JsonObject, catalogAssets?: Para
  * 分析单元的规则配置：逐项点选规则，平台实时映射为算子链路，运行后在效果预览中查看结论与数据。
  * 规则以保存的配置为准，运行前有未保存的改动会先保存；尚未创建的单元先创建，再在新页面自动运行。
  */
-export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, openTab, actions, canRun, saveBeforeRun, autoRun, sharedPreview, previewTarget, previewActionsTarget, previewView = 'conclusion', onPreviewStale, onChainPublished, openPreview, loadFieldValues }: Omit<SceneEditProps, 'change'> & {
+export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, actions, canRun, saveBeforeRun, autoRun, runVisible, previewTarget, previewActionsTarget, previewView = 'conclusion', onPreviewStale, onChainPublished, openPreview, loadFieldValues }: Omit<SceneEditProps, 'change'> & {
   base: string
   change: Dispatch<SetStateAction<JsonObject>>
   savedConfig?: JsonObject
@@ -83,8 +83,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   previewUnavailable?: string
   tables?: SourceTable[]
   assets?: ReturnType<typeof useLoad<ParameterAsset[]>>
-  /** 前往其他页签；没有编辑权限时不提供。 */
-  openTab?: (tab: 'overview' | 'rules' | 'scope') => void
   actions?: ReactNode
   /** 可以运行（不要求已保存）：有编辑与预览权限。 */
   canRun?: boolean
@@ -92,8 +90,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   saveBeforeRun?: (config: JsonObject) => Promise<Resource | undefined>
   /** 跳转后自动继续一次运行。 */
   autoRun?: boolean
-  /** 规则结论预览改由外层共用的效果预览面板展示，不在规则配置页内另起一张卡片。 */
-  sharedPreview?: boolean
   /** 共用面板中预留的挂载点；尚未挂载时暂不渲染预览内容。 */
   previewTarget?: HTMLElement | null
   /** 共用面板标题栏中放置「重新编排」按钮的挂载点。 */
@@ -104,6 +100,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   onPreviewStale?: (stale: boolean) => void
   /** 编排完成并自动补发链路后通知外层刷新版本与链路状态。 */
   onChainPublished?: (chain: { version: number; unitVersion: number }) => void
+  /** 页面上正显示规则配置中的「运行规则」，预览面板不再重复提供编排按钮。 */
+  runVisible?: boolean
   /** 切换到效果预览视图。 */
   openPreview?: () => void
   /** 读取结果表某个字段的实际取值，供规则的比较值点选。 */
@@ -213,10 +211,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     (draftsEdited || !!previewHistory.meta?.draftRevision && previewHistory.meta.draftRevision !== draftRevision)
   useEffect(() => { onPreviewStale?.(previewStale) }, [onPreviewStale, previewStale])
   const report = previewHistory?.data.unitConclusion
-  // 预览操作与内容：独立使用时放进「效果预览」卡片，共用时挂到外层效果预览面板。
+  // 预览操作与内容，挂到外层效果预览面板；没有预览权限时外层不提供面板，也就不显示。
   const previewActions = <>
         {canPreview && <ChainButton items={report?.processedDatasets ?? []} verification={report?.verification} datasetNames={datasetNames} design={previewHistory?.data.processingDesign} title={report?.title?.replace(/<[^>]+>/g, '') || '分析单元'} running={previewRunning} />}
-        {!readOnly && canPreview && <Button primary={!previewHistory} className="compact-button" busy={previewRunning}
+        {/* 并排查看规则配置时，左侧的「运行规则」已是同一操作。 */}
+        {!readOnly && canPreview && !runVisible && <Button primary={!previewHistory} className="compact-button" busy={previewRunning}
           disabled={!previewInput || previewRunning || !datasets.some(dataset => dataset.tableId)}
           tooltip={draftRevision === 0 ? '创建分析单元后可编排' : draftsEdited ? '草稿正在自动保存，保存后可编排'
             : complete ? undefined : active.length ? '请先修正无法映射的规则' : '请先添加并启用规则'}
@@ -227,12 +226,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           }}>
           {!previewRunning && <RefreshCw size={16} aria-hidden="true" />}{previewRunning ? '正在编排…' : previewHistory ? '重新编排' : '开始编排'}
         </Button>}
-        {/* 共用面板自带关闭与放大，不再另放收起按钮。 */}
-        {!sharedPreview && (previewOpen || previewHistory) && <Button className="compact-button"
-          aria-expanded={previewOpen} aria-controls={previewId} disabled={!canPreview}
-          onClick={() => setPreviewOpen(open => !open)}>
-          {previewOpen ? '收起预览' : '查看历史预览'}<ChevronDown size={16} aria-hidden="true" />
-        </Button>}
   </>
   // 有历史预览或正在编排时始终保留结果区：期间修改规则不能中断进行中的编排。
   const keepResults = !!previewHistory || previewRunning
@@ -242,7 +235,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           {parsedPreviewParams.error && <Guidance tone="warning">{parsedPreviewParams.error}</Guidance>}
         </div>}
         {!canPreview && <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>}
-        {canPreview && !previewOpen && !previewHistoryLoading && !previewHistory && <Empty>尚未生成效果预览，点击「开始编排」生成。</Empty>}
+        {canPreview && !previewOpen && !previewHistoryLoading && !previewHistory && <Empty>尚未生成效果预览，点击「{runVisible ? '运行规则' : '开始编排'}」生成。</Empty>}
         {canPreview && previewHistoryLoading && !previewOpen && <Loading label="正在读取历史预览" />}
         {/* 数据页列出经算子链路处理后的数据；来自同一次编排，与结论一致。 */}
         {canPreview && previewOpen && previewView === 'data' && (previewRunning ? <Loading label="正在编排算子链路，完成后显示加工后的数据" />
@@ -289,22 +282,19 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         tooltip={!active.length ? '请先添加并启用规则' : mappingLoading ? '正在检查规则' : !complete ? '请先补全标出问题的规则' : needsSave ? '将先保存再运行' : undefined}
         onClick={() => void runRules()}>{!previewRunning && <Play size={16} aria-hidden="true" />}{previewRunning ? '正在运行…' : '运行规则'}</Button>}
     </>}>
-      <RuleBuilder config={config} readOnly={!!readOnly} tables={tables} mapping={mapping} openDataScope={openTab && (() => openTab('scope'))} loadFieldValues={loadFieldValues}
+      <RuleBuilder config={config} readOnly={!!readOnly} tables={tables} mapping={mapping} loadFieldValues={loadFieldValues}
         change={next => change({ ...next, ruleMode: 'structured' })} />
     </Card>
-    <div className="rule-flow-results" data-has-results="false" data-preview-collapsed={sharedPreview || !previewOpen}>
+    <div className="rule-flow-results">
       <Card icon={Workflow} title="算子链路映射" className="rule-flow-optimized"
-        help={'规则保存后由平台自动映射为算子链路。\n这里实时显示当前规则映射出的加工步骤；点击「开始编排」后，平台按这些步骤在全量数据上计算并生成结论。'}
+        help={'规则保存后由平台自动映射为算子链路。\n这里实时显示当前规则映射出的加工步骤；点击「运行规则」后，平台按这些步骤在全量数据上计算并生成结论。'}
         status={mappingLoading && pickedRules.length > 0 ? <Badge tone="processing">映射中</Badge> : undefined}>
         <RuleMappingView mapping={mapping} loading={mappingLoading} error={mappingError} count={pickedRules.filter(rule => rule.enabled).length}
           title={textValue(config.name) || '分析单元'} />
       </Card>
-      {!sharedPreview && <Card icon={ChartNoAxesCombined} title="效果预览" help={previewHelp} status={previewStale && <Badge tone="warning">待更新</Badge>} className="rule-flow-preview" actions={previewActions}>
-        {previewBody}
-      </Card>}
     </div>
-    {sharedPreview && previewActionsTarget && createPortal(previewActions, previewActionsTarget)}
-    {sharedPreview && previewTarget && createPortal(<div className="rule-flow-preview rule-shared-preview">
+    {previewActionsTarget && createPortal(previewActions, previewActionsTarget)}
+    {previewTarget && createPortal(<div className="rule-flow-preview rule-shared-preview">
       {previewBody}
     </div>, previewTarget)}
   </div>

@@ -51,7 +51,7 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
   } } }))
   await page.goto('/workspaces/' + fixture.tenantId + '/topics/' + topic.code + '')
   // 主题只在点击后生成，打开页面不会自动预览。
-  await page.getByRole('button', { name: '生成预览', exact: true }).click()
+  await page.getByRole('button', { name: /^(生成预览|按检索条件预览)$/ }).click()
   const conclusions = page.getByRole('region', { name: '分析结论', exact: true })
   await expect(conclusions.getByRole('cell', { name: '库存差额需要复核' })).toBeVisible()
   // 固定骨架中没有写出的行在结论下方提示作者，区分未命中与漏写。

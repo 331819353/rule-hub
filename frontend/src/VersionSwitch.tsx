@@ -132,7 +132,7 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
     }}><GitBranch size={16} aria-hidden="true" />版本</Button>
     <dialog className="dialog dialog-panes version-switch-dialog" ref={dialog} aria-labelledby={titleId}
       onClose={() => setOpen(false)} onCancel={event => {
-        // 只读详情的关闭按钮与底部「关闭」一致。切换审核仍退回列表，提交中禁止关闭。
+        // 列表与只读详情直接关闭。切换审核仍退回列表，提交中禁止关闭。
         if (pending || chosen) event.preventDefault()
         if (!pending && chosen) selectVersion(null)
       }}>
@@ -226,12 +226,11 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
         </>}
         <ErrorNotice error={error} />
       </div>
-      <div className="dialog-actions">
-        {!showList && <Button disabled={pending} onClick={() => selectVersion(null)}>返回版本列表</Button>}
-        {chosen ? <Button primary busy={pending} disabled={pending || !ready || ready.blocked || (dirty && !editingAcknowledged)}
-          onClick={() => void submit()}>{pending ? '正在切换…' : '确认切换并重置草稿'}</Button>
-          : <Button disabled={pending} onClick={() => dialog.current?.close()}>关闭</Button>}
-      </div>
+      {!showList && <div className="dialog-actions">
+        <Button disabled={pending} onClick={() => selectVersion(null)}>返回版本列表</Button>
+        {chosen && <Button primary busy={pending} disabled={pending || !ready || ready.blocked || (dirty && !editingAcknowledged)}
+          onClick={() => void submit()}>{pending ? '正在切换…' : '确认切换并重置草稿'}</Button>}
+      </div>}
     </dialog>
   </>
 }

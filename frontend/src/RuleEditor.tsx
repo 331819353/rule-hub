@@ -76,7 +76,6 @@ const newCondition = () => ({ fieldId: '', operator: 'eq' })
 const membershipOperator = (operator: string) => operator === 'in' || operator === 'notIn'
 const fuzzyOperator = (operator: string) => operator === 'contains' || operator === 'notContains'
 const emptyOperator = (operator: string) => operator === 'isNull' || operator === 'isNotNull'
-const parameterOperator = (operator: string) => ['eq', 'gt', 'gte', 'lt', 'lte', 'contains'].includes(operator)
 
 function preferredValueSource(field?: Field): ValueSource {
   return field?.type && ['integer', 'decimal', 'date', 'timestamp'].includes(field.type) ? 'fixedValue' : 'fieldValue'
@@ -613,64 +612,6 @@ export function ColumnEditor({ value, fields, change, readOnly }: {
 }
 
 export const dataTypes = [['string','文本'],['integer','整数'],['decimal','小数'],['boolean','布尔值'],['date','日期'],['timestamp','时间戳'],['stringList','标签列表']]
-export function ParameterEditor({ value, fields, scopeKey, change, readOnly }: {
-  value: unknown; fields?: Field[]; scopeKey?: 'sceneCodes' | 'sectionCodes'; change: (value: JsonObject[]) => void; readOnly: boolean
-}) {
-  const entries = arrayValue<JsonObject>(value)
-  return <div className="fields">
-    <div className="inline-heading"><h3>{fields ? '业务参数绑定' : '对外参数声明'}</h3>
-      {!readOnly && <AddButton onClick={() => change([...entries, { name: '', type: 'string', required: false, ...(fields ? { fieldId: '', operator: 'eq' } : {}) }])}>添加参数</AddButton>}</div>
-    {entries.length > 0 && <div className="adaptive-grid service-parameter-grid">{entries.map((entry, index) => {
-      const update = (next: JsonObject) => change(entries.map((item, i) => index === i ? next : item))
-      const field = fields?.find(field => field.fieldId === entry.fieldId)
-      const type = textValue(entry.type) || 'string'
-      const ordered = ['date','timestamp','integer','decimal'].includes(type)
-      const enumeration = arrayValue<unknown>(entry.enum)
-      return <div key={index} className="editor-item">
-        <div className="inline-heading"><h4>{textValue(entry.name) || '参数 ' + (index + 1)}</h4>
-          {!readOnly && <RemoveButton name="删除参数" onClick={() => change(entries.filter((_, i) => i !== index))} />}</div>
-        <div className="field-grid service-parameter-fields">
-          <TextInput label="参数名称" value={textValue(entry.name)} readOnly={readOnly} onChange={e => update({ ...entry, name: e.target.value })} />
-          <Select label="参数类型" value={type} disabled={readOnly} onChange={e => update({ ...entry, type: e.target.value, default: undefined, min: undefined, max: undefined, enum: undefined })}>
-            {dataTypes.filter(([id]) => id !== 'stringList').map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </Select>
-          {fields && <>
-            <FieldSelect label="绑定字段" value={textValue(entry.fieldId)} fields={fields} readOnly={readOnly}
-              change={fieldId => update({ ...entry, fieldId, operator: 'eq' })} />
-            <Select label="绑定运算" value={textValue(entry.operator)} disabled={readOnly}
-              onChange={e => update({ ...entry, operator: e.target.value })}>
-              {operators(field).filter(parameterOperator).map(value => <option key={value} value={value}>{operationNames[value]}</option>)}
-            </Select>
-            {(field?.type === 'timestamp' && type === 'date' || !!entry.transform) && <Select label="转换方式" value={textValue(entry.transform)} disabled={readOnly}
-              onChange={e => update({ ...entry, transform: e.target.value || undefined })}>
-              <option value="">原值</option><option value="dateStartOfDay">业务日零点</option>
-            </Select>}
-          </>}
-          <TypedValue label="默认值" type={type} value={entry.default} readOnly={readOnly} change={value => update({ ...entry, default: value === '' ? undefined : value })} />
-          {ordered && <>
-            <TypedValue label="下限" type={type} value={entry.min} readOnly={readOnly} change={value => update({ ...entry, min: value === '' ? undefined : value })} />
-            <TypedValue label="上限" type={type} value={entry.max} readOnly={readOnly} change={value => update({ ...entry, max: value === '' ? undefined : value })} />
-          </>}
-          {scopeKey && <TextInput label={scopeKey === 'sceneCodes' ? '适用分析单元编码' : '适用主题内单元编码'} hint="多个编码用逗号分隔，留空适用全部"
-            value={arrayValue<string>(entry[scopeKey]).join(',')} readOnly={readOnly}
-            onChange={e => update({ ...entry, [scopeKey]: e.target.value.split(',') })}
-            onBlur={e => update({ ...entry, [scopeKey]: e.target.value.split(',').map(item => item.trim()).filter(Boolean) })} />}
-        </div>
-        <div className="control-row service-parameter-actions">
-          <label className="check"><input type="checkbox" checked={entry.required === true} disabled={readOnly}
-            onChange={e => update({ ...entry, required: e.target.checked })} />必填参数</label>
-          {!readOnly && <AddButton onClick={() => update({ ...entry, enum: [...enumeration, type === 'integer' ? 0 : type === 'boolean' ? true : ''] })}>添加枚举值</AddButton>}
-        </div>
-        {enumeration.map((value, i) => <div className="inline-field-actions" key={i}>
-          <TypedValue label={'枚举值 ' + (i + 1)} type={type} value={value} readOnly={readOnly}
-            change={value => update({ ...entry, enum: enumeration.map((old, k) => k === i ? value : old) })} />
-          {!readOnly && <RemoveButton name="移除枚举值" onClick={() => update({ ...entry, enum: enumeration.filter((_, k) => k !== i) })} />}
-        </div>)}
-      </div>
-    })}</div>}
-  </div>
-}
-
 export function DerivedFieldEditor({ value, change, readOnly }: {
   value: unknown; change: (value: JsonObject[]) => void; readOnly: boolean
 }) {
@@ -698,27 +639,5 @@ export function DerivedFieldEditor({ value, change, readOnly }: {
           onBlur={e => update({ ...field, allowedValues: e.target.value.split(',').map(item => item.trim()).filter(Boolean) })} />}
       </div>
     })}
-  </div>
-}
-
-export function ConstraintEditor({ value, parameters, change, readOnly }: {
-  value: unknown; parameters: JsonObject[]; change: (constraints: JsonObject[]) => void; readOnly: boolean
-}) {
-  const rules = arrayValue<JsonObject>(value)
-  const names = parameters.map(parameter => textValue(parameter.name)).filter(Boolean)
-  return <div className="fields">
-    <div className="inline-heading"><h3>参数间约束</h3>{!readOnly && names.length > 1 &&
-      <AddButton onClick={() => change([...rules, { left: names[0], operator: 'lt', right: names[1] }])}>添加约束</AddButton>}</div>
-    {rules.map((constraint, index) => <div key={index} className="editor-item constraint-row">
-      {(['left', 'right'] as const).map((side, i) => {
-        const current = textValue(constraint[side])
-        return <Select key={side} label={i === 0 ? '较小的参数' : '较大的参数'} value={current} disabled={readOnly}
-          onChange={e => change(rules.map((rule,k) => index === k ? { ...rule, [side]: e.target.value } : rule))}>
-          <option value="">请选择</option>{current && !names.includes(current) && <option value={current}>{current}（当前不可用）</option>}
-          {names.map((name, i) => <option key={i} value={name}>{name}</option>)}
-        </Select>
-      })}
-      {!readOnly && <RemoveButton name="删除参数约束" onClick={() => change(rules.filter((_, i) => i !== index))} />}
-    </div>)}
   </div>
 }

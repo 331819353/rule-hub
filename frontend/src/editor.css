@@ -81,7 +81,6 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 /* Leave room for a parameter's name and type while letting each row size to its tallest card. */
 .local-parameter-grid { --column-min: 20rem; }
 .local-parameter-grid :is(h3, small) { overflow-wrap: anywhere; }
-.service-binding-grid { --column-min: 24rem; }
 .service-parameter-grid { --column-min: 23rem; }
 .service-parameter-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
 .service-parameter-actions { justify-content: space-between; }
@@ -217,12 +216,6 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .agent-log > li > span { grid-column: 2; min-width: 0; color: var(--text); overflow-wrap: anywhere; white-space: pre-wrap; }
 .agent-log > li[data-stage="failed"] > span { color: var(--danger-text, var(--text)); }
 .agent-log > li:is([data-stage="repairing"], [data-stage="retrying"]) > span { color: var(--warning-text, var(--text)); }
-.rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--info-bg); }
-@container (min-width: 42rem) {
-  .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] { grid-template-columns: repeat(2, minmax(0,1fr)); }
-  .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] > .card > .card-heading { min-block-size: var(--control-height); }
-}
-.rule-flow-preview .button[aria-expanded="true"] > svg { transform: rotate(180deg); }
 .rule-flow-summary {
   display: grid;
   gap: 8px;

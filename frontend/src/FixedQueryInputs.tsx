@@ -39,15 +39,6 @@ export function queryInputLabel(path: string) {
   return queryInputKeys(path).map(key => key || '""').join(' › ')
 }
 
-export function hasQueryInput(fields: QueryFields, path: string) {
-  let node: unknown = fields
-  for (const key of queryInputKeys(path)) {
-    if (!node || typeof node !== 'object' || !Object.prototype.propertyIsEnumerable.call(node, key)) return false
-    node = (node as QueryFields)[key]
-  }
-  return true
-}
-
 function queryPointer(key: string) {
   return '/' + key.replace(/~/g, '~0').replace(/\//g, '~1')
 }

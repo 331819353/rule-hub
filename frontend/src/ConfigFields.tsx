@@ -1,26 +1,10 @@
 import { X } from 'lucide-react'
 import { useState } from 'react'
-import { arrayValue, collect, textValue, type JsonObject, type ResourceType, type ServiceType, type Version } from './api'
-import { ticketConstraints, versionName } from './templates'
+import { arrayValue, collect, textValue, type JsonObject, type ResourceType, type Version } from './api'
 import { SceneAnalysis } from './SceneFields'
-import { topicUnitVersion } from './topicUnits'
-import { Badge, ErrorNotice, HelpTip, JsonField, Loading, Select, TextArea, TextInput, useLoad } from './ui'
-
-import { ConstraintEditor, ParameterEditor } from './RuleEditor'
+import { Badge, TextArea, TextInput } from './ui'
 
 type EditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
-
-function setProperty(object: JsonObject, name: string, value: unknown): JsonObject {
-  if (value !== undefined) return { ...object, [name]: value }
-  const next = { ...object }
-  delete next[name]
-  return next
-}
-
-export function Property({ config, change, name, label, readOnly, kind, optional }: EditProps & { name: string; label: string; kind?: 'object' | 'array'; optional?: boolean }) {
-  return <JsonField key={name} label={label} value={config[name]} readOnly={readOnly} kind={kind} optional={optional}
-    onChange={value => change(setProperty(config, name, value))} />
-}
 
 function SceneTagsField({ tags, readOnly, onChange }: { tags: string[]; readOnly: boolean; onChange: (tags: string[]) => void }) {
   const [draft, setDraft] = useState('')
@@ -88,81 +72,4 @@ export type PublishedResource = Version & { kind: ResourceType; code: string; di
 /** 一次读取同类资源已发布的全部未下线版本，请求数不随资源数量增加。停用资源带 disabled，供旧引用回显，新增引用时须排除。 */
 export function published(base: string, kind: ResourceType, signal: AbortSignal) {
   return collect<PublishedResource>(base + '/' + kind + '?view=versions', signal)
-}
-
-function versionKey(code: string, version: unknown) {
-  return code && version ? code + ':' + version : ''
-}
-
-export function ServiceFields({ config, change, readOnly, base, type }: EditProps & { base: string; type: ServiceType }) {
-  const versions = useLoad(signal => published(base, 'topics', signal), base + '/' + type + '/targets')
-  const scenes = useLoad(signal => published(base, 'scenes', signal), base + '/' + type + '/scenes')
-  const targets = versions.data ?? []
-  const dataSections = arrayValue<JsonObject>(config.sections)
-  const topicKey = versionKey(textValue(config.topicCode), config.topicFollowCurrent ? 'current' : config.topicVersion)
-  const selectedTopic = targets.find(item => versionKey(item.code, item.version) === topicKey ||
-    item.status === 'current' && versionKey(item.code, 'current') === topicKey)
-
-  function parameters(configs: (JsonObject | undefined)[]) {
-    const map = new Map<string, JsonObject>()
-    for (const config of configs) {
-      for (const binding of arrayValue<JsonObject>(config?.parameterBindings)) {
-        const { fieldId, operator, transform, ...param } = binding
-        void fieldId
-        void operator
-        void transform
-        map.set(textValue(param.name), param)
-      }
-    }
-    return [...map.values()]
-  }
-
-  function fill(topic: PublishedResource, followCurrent: boolean) {
-    const sections = arrayValue<JsonObject>(topic.config?.sections)
-    const sectionScenes = sections.map(section => topicUnitVersion(scenes.data ?? [], section))
-    const parametersFromScenes = parameters(sectionScenes.map(scene => scene?.config))
-    const ticketDates = ['startDate', 'endDateExclusive'].every(name => parametersFromScenes.some(parameter => parameter.name === name))
-    change({
-      ...config,
-      topicCode: topic.code,
-      topicVersion: topic.version,
-      topicFollowCurrent: followCurrent,
-      parameters: parametersFromScenes,
-      ...(ticketDates ? { parameterConstraints: ticketConstraints } : {}),
-      sections: sections.map(section => {
-        const prior = topic.code === config.topicCode ? dataSections.find(item => item.sectionCode === section.sectionCode) : undefined
-        return prior ?? { sectionCode: section.sectionCode, publicFieldIds: [] }
-      }),
-    })
-  }
-
-  return <div className="fields">
-    {(versions.loading || scenes.loading) && <Loading label="正在读取可用发布版本" />}
-    <ErrorNotice error={versions.error} retry={versions.reload} />
-    <ErrorNotice error={scenes.error} retry={scenes.reload} />
-    <Select label="分析主题发布版本" value={topicKey} disabled={readOnly || scenes.loading} onChange={event => {
-      const follow = event.target.value.endsWith(':current')
-      const topic = targets.find(item => versionKey(item.code, follow ? 'current' : item.version) === event.target.value &&
-        (!follow || item.status === 'current'))
-      if (topic) fill(topic, follow)
-      else change({ ...config, topicCode: '', topicVersion: 0, topicFollowCurrent: false, sections: [] })
-    }}>
-      <option value="">选择分析主题发布版本</option>
-      {topicKey && !selectedTopic && <option value={topicKey}>{topicKey}（当前不可选）</option>}
-      {targets.flatMap(target => [
-        ...(target.status === 'current' ? [<option value={versionKey(target.code, 'current')} key={versionKey(target.code, 'current')}>{versionName(target.code, target.config)} · 跟随当前发布版本（v{target.version}）</option>] : []),
-        <option value={versionKey(target.code, target.version)} key={versionKey(target.code, target.version)}>{versionName(target.code, target.config)} · 指定 v{target.version}</option>,
-      ])}
-    </Select>
-    {dataSections.length > 0 && <div className="adaptive-grid service-binding-grid">{dataSections.map((section, index) => {
-      const binding = arrayValue<JsonObject>(selectedTopic?.config?.sections).find(item => item.sectionCode === section.sectionCode)
-      return <div className="editor-item" key={textValue(section.sectionCode) || index}>
-        <h4>{textValue(binding?.title) || textValue(section.sectionCode)}<HelpTip label="章节说明" text="对外输出由 DeerFlow 智能体综合该单元结论生成。" /></h4>
-      </div>
-    })}</div>}
-    <ParameterEditor value={config.parameters} readOnly={readOnly} scopeKey="sectionCodes"
-      change={parameters => change({ ...config, parameters })} />
-    <ConstraintEditor value={config.parameterConstraints} parameters={arrayValue<JsonObject>(config.parameters)} readOnly={readOnly}
-      change={parameterConstraints => change({ ...config, parameterConstraints })} />
-  </div>
 }

@@ -250,20 +250,13 @@ tbody th.management-description {
 .metric-ring { display: grid; flex: none; place-items: center; width: 52px; }
 .metric-ring > svg, .metric-ring > span { grid-area: 1/1; width: 100%; }
 .metric-ring > span { font-weight: var(--weight-strong); font-size: var(--font-small); text-align: center; }
-.ring-value { transition: stroke-dasharray var(--motion-slow) var(--ease-standard), stroke var(--motion-fast); }
-[data-inverted=true] .ring-value { stroke: var(--chart-2); }
+.ring-value { transition: stroke-dasharray var(--motion-slow) var(--ease-standard); }
 .ring-legend { display: grid; width: fit-content; max-width: 100%; }
-.ring-legend button {
-  display: flex; align-items: center; gap: 6px; min-height: 28px; margin-inline: -6px; padding: 2px 6px;
-  border: 0; border-radius: var(--radius-tag); background: transparent; color: var(--secondary);
-}
+.ring-legend > span { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--secondary); }
 .ring-legend i { width: 8px; height: 8px; border-radius: 50%; background: var(--stroke); }
 .ring-legend b { margin-left: auto; padding-left: var(--space-2); color: var(--heading); }
-.ring-legend button[aria-pressed=true] { color: var(--accent-hover); font-weight: var(--weight-medium); }
-.ring-legend button[aria-pressed=true] i { background: var(--chart-1); }
-[data-inverted=true] .ring-legend button[aria-pressed=true] { color: var(--processing-text); }
-[data-inverted=true] button[aria-pressed=true] i { background: var(--chart-2); }
-.ring-legend button:hover { background: var(--surface-hover); }
+.ring-legend > span:first-child { color: var(--accent-hover); font-weight: var(--weight-medium); }
+.ring-legend > span:first-child i { background: var(--chart-1); }
 @container (max-width: 1000px) { .ring-metric dt { display: none; } }
 @container (max-width: 760px) {
   .management-metrics { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -334,13 +327,6 @@ tbody th.management-description {
     padding-block: var(--space-2);
   }
 }
-
-.management-version-history .table-scroll {
-  max-block-size: min(32rem, 65dvh);
-  overflow-y: auto;
-}
-.management-version-history thead th { position: sticky; inset-block-start: 0; }
-.management-version-history tr:has(.text-button[aria-pressed="true"]) { background: var(--accent-soft); }
 
 .management-options {
   align-self: stretch;
